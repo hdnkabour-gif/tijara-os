@@ -205,7 +205,7 @@ export function registerOrderRoutes(k: Kit) {
   });
 
   add('GET', '/order-requests', 'session', async (rc) => {
-    const a = await authorize(rc, 'orders.view'), branchId = uuid(rc.query.get('branchId'), 'branchId');
+    const a = await authorize(rc, 'orders.view', { drain: true }), branchId = uuid(rc.query.get('branchId'), 'branchId');
     a.assertBranch(branchId);
     const status = rc.query.get('status') ? oneOf(rc.query.get('status'), 'status', ['pending', 'accepted', 'rejected'] as const) : null;
     const requests = (await withTenant(runtime, a.ctx, (c) => c.query(
@@ -223,8 +223,8 @@ export function registerOrderRoutes(k: Kit) {
     return { body: { requests } };
   });
 
-  const loadRequest = async (rc: Rc, perm: string) => {
-    const a = await authorize(rc, perm), id = uuid(rc.params.id, 'id');
+  const loadRequest = async (rc: Rc, perm: string, drain = false) => {
+    const a = await authorize(rc, perm, { drain }), id = uuid(rc.params.id, 'id');
     const r = (await withTenant(runtime, a.ctx, (c) => c.query('SELECT branch_id FROM order_requests WHERE id=$1', [id]))).rows[0];
     if (!r) throw new HttpError(404, 'NOT_FOUND', 'order request not found');
     a.assertBranch(r.branch_id);
@@ -236,6 +236,7 @@ export function registerOrderRoutes(k: Kit) {
     const { a, id } = await loadRequest(rc, 'orders.manage');
     if (!a.permissions.includes('sale.create')) throw new HttpError(403, 'FORBIDDEN', 'sale.create required to accept an order');
     const result = await runCommand(runtime, a.ctx, { key: idemKey(rc), type: 'order_request_accept', payload: { id } }, async (cc) => {
+      await cc.client.query("SELECT assert_tenant_module('orders')");     // re-checked in this transaction, before the row lock
       const r = (await cc.client.query('SELECT * FROM order_requests WHERE id=$1 FOR UPDATE', [id])).rows[0];
       if (r.status !== 'pending') throw new HttpError(409, 'INVALID_STATE', `this order was already ${r.status}`);
       // the kitchen may have been switched off since intake: such an order is then paid directly (no stuck preparation)
@@ -268,7 +269,7 @@ export function registerOrderRoutes(k: Kit) {
   /** Checkout of an accepted order from the inbox: at once when it does not go through the kitchen, else once it is ready.
    *  Same payment engine as everywhere (invoice issued once, stock committed once); retries replay the stored result. */
   add('POST', '/order-requests/:id/pay', 'session', async (rc) => {
-    const { a, id } = await loadRequest(rc, 'orders.manage');
+    const { a, id } = await loadRequest(rc, 'orders.manage', true);
     if (!a.permissions.includes('sale.create')) throw new HttpError(403, 'FORBIDDEN', 'sale.create required to take a payment');
     const payments = list(rc.body.payments, 'payments', 5).map((p: any, i: number) => ({
       method: oneOf(p.method, `payments[${i}].method`, PAYMENT_METHODS), amount: num(p.amount, `payments[${i}].amount`, { positive: true }) }));
@@ -286,7 +287,7 @@ export function registerOrderRoutes(k: Kit) {
   });
   /** An accepted order that will not be collected: the sale is cancelled and its reserved stock released (before any preparation). */
   add('POST', '/order-requests/:id/cancel', 'session', async (rc) => {
-    const { a, id } = await loadRequest(rc, 'orders.manage');
+    const { a, id } = await loadRequest(rc, 'orders.manage', true);
     if (!a.permissions.includes('sale.void')) throw new HttpError(403, 'FORBIDDEN', 'sale.void required to cancel an accepted order');
     const reason = str(rc.body.reason, 'reason', 300);
     const result = await runCommand(runtime, a.ctx, { key: idemKey(rc), type: 'order_request_cancel', payload: { id, reason } }, async (cc) => {

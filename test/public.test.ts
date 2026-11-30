@@ -334,4 +334,56 @@ describe('Issue #19 review: the public side follows the shop modules',()=>{
     expect((await setModule(A.ownerToken,'online',true)).status).toBe(200);                  // data kept: photo and menu come back
     expect((await menu()).json.items.find((i:any)=>i.id===beef).media).toHaveLength(1);
   });
+
+  it('PM3 (TIJ-R02c): checkout, acceptance and menu edits in flight lose against an owner switch-off, a platform switch-off and a menu closing',async()=>{
+    const hold=async(tenantId:string,sql:string,v:unknown[],lock=true)=>{
+      const c=await owner.connect();
+      await c.query('BEGIN'); await c.query("SELECT set_config('app.tenant_id',$1,true)",[tenantId]);
+      if(lock) await c.query('SELECT pg_advisory_xact_lock(1917, hashtext($1))',[tenantId]);
+      await c.query(sql,v);
+      return async()=>{await c.query('COMMIT');c.release();};
+    };
+    const inShop=async(t:string,q:string,v:unknown[])=>{const c=await owner.connect();try{await c.query('BEGIN');await c.query("SELECT set_config('app.tenant_id',$1,true)",[t]);
+      const r=(await c.query(q,v)).rows;await c.query('COMMIT');return r;}finally{c.release();}};
+    const waiting=async<T>(p:Promise<T>)=>{let done=false;const q=p.then((r)=>{done=true;return r;});await new Promise((r)=>setTimeout(r,400));expect(done).toBe(false);return {result:q};};
+    const ownerOff=`INSERT INTO tenant_modules (tenant_id,module,enabled) VALUES ($1,$2,false) ON CONFLICT (tenant_id,module) DO UPDATE SET enabled=false`;
+    const platformOff=`INSERT INTO tenant_quotas (tenant_id,feature_overrides) VALUES ($1,jsonb_build_object($2::text,false))
+      ON CONFLICT (tenant_id) DO UPDATE SET feature_overrides=tenant_quotas.feature_overrides||jsonb_build_object($2::text,false)`;
+    const cases:[string,(t:string)=>[string,unknown[],boolean]][]=[
+      ['owner switches orders off',(t)=>[ownerOff,[t,'orders'],true]],
+      ['platform switches online off',(t)=>[platformOff,[t,'online'],true]],
+      ['owner closes online orders',(t)=>[`UPDATE shop_menu_settings SET accepting_orders=false WHERE tenant_id=$1`,[t],false]],
+    ];
+    for(const [label,change] of cases){
+      const {A,slug,menu,beef,choice}=await menuShop(`Race: ${label}`);
+      const m=await readyToOrder(menu);
+      try{
+        const [sql,v,lock]=change(A.tenantId);
+        const commit=await hold(A.tenantId,sql,v,lock);
+        const name=`Racer ${label}`;
+        const r=await waiting(order(slug,{formToken:m.formToken,mode:'pickup',wantedAt:m.ordering.slots[0].at,customerName:name,customerPhone:'0600000011',
+          lines:[{itemId:beef,qty:1,choiceIds:[choice('Nature')]}]}));
+        await commit();
+        const res=await r.result;
+        expect(res.status,label).toBe(409); expect(res.json.error.code,label).toBe('CLOSED');
+        const rows=await inShop(A.tenantId,`SELECT count(*)::int AS n, (SELECT count(*)::int FROM order_requests) AS total FROM order_requests WHERE customer_name=$1`,[name]);
+        expect(rows[0].n,label).toBe(0);                                                         // nothing half-created
+        expect(rows[0].total,label).toBe(0);                                                     // (and RLS really shows this shop's rows: see below)                                                                 // nothing half-created
+      }finally{ vi.useRealTimers(); }
+    }
+    // the staff accept a request while the owner switches order-taking off; a dish card is edited while the platform removes online
+    const {A,beef}=await menuShop('Race: accept and edit');
+    const req=(await api.call('POST','/order-requests',{token:A.ownerToken,headers:{'idempotency-key':key()},body:{branchId:A.branchId,toKitchen:false,
+      lines:[{itemId:beef,qty:1,choiceIds:[(await api.call('GET',`/items/${beef}/options`,as(A.ownerToken))).json.groups[0].choices[0].id]}]}})).json.id;
+    let commit=await hold(A.tenantId,ownerOff,[A.tenantId,'orders']);
+    const acc=await waiting(api.call('POST',`/order-requests/${req}/accept`,{token:A.ownerToken,headers:{'idempotency-key':key()},body:{}}));
+    await commit();
+    expect((await acc.result).status).toBe(403);
+    expect((await inShop(A.tenantId,`SELECT status FROM order_requests WHERE id=$1`,[req]))[0].status).toBe('pending');   // row visible in context
+    commit=await hold(A.tenantId,platformOff,[A.tenantId,'online']);
+    const edit=await waiting(api.call('PUT',`/items/${beef}/menu`,{token:A.ownerToken,body:{category:'Changed during the switch'}}));
+    await commit();
+    expect((await edit.result).status).toBe(403);
+    expect((await inShop(A.tenantId,`SELECT category FROM item_menu WHERE item_id=$1`,[beef]))[0].category).toBe('Viandes');
+  });
 });

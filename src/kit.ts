@@ -17,7 +17,7 @@ export interface Authz {
 }
 export interface Kit {
   add(method: string, path: string, auth: 'public' | 'session', handler: Handler, opts?: { raw?: number }): void;
-  authorize(rc: Rc, perm: string, opts?: { module?: ModuleId }): Promise<Authz>;
+  authorize(rc: Rc, perm: string, opts?: { module?: ModuleId; drain?: boolean }): Promise<Authz>;
   idemKey(rc: Rc): string;
   runtime: pg.Pool; platform: pg.Pool; media: MediaStore; production: boolean;
 }

@@ -2,7 +2,7 @@ import { audit } from './audit.js';
 import { withTenant } from './db.js';
 import { checkPasswordPolicy, hashPassword } from './auth.js';
 import { HttpError, bad, num, optNum, optStr, optUuid, str, uuid } from './http.js';
-import { ENTITLEMENT_SQL, MODULES, moduleOf, moduleStates, permAllowed } from './entitlements.js';
+import { ENTITLEMENT_SQL, MODULES, moduleOf, moduleStates, openWork, permAllowed } from './entitlements.js';
 import { ALL_PERMISSIONS, PERMISSION_GROUPS, isPermission } from './permissions.js';
 import type { Kit } from './kit.js';
 
@@ -199,6 +199,10 @@ export function registerAdminRoutes(k: Kit) {
     const off = added.find((p) => !permAllowed(a.modules, p));
     if (off) throw new HttpError(403, 'FEATURE_NOT_IN_PLAN', `module ${moduleOf(off)} is not enabled for this shop`);
   };
+  /** The same check AGAIN inside the transaction that writes the grant (module lock first; TIJ-R02c). */
+  const assertModulesTx = async (c: any, added: string[]) => {
+    for (const m of new Set(added.map(moduleOf))) if (m !== 'core') await c.query('SELECT assert_tenant_module($1)', [m]);
+  };
   add('POST', '/roles', 'session', async (rc) => {
     const a = await authorize(rc, 'users.manage');
     if (a.roleName !== 'owner') throw new HttpError(403, 'FORBIDDEN', 'only an owner may manage role definitions');
@@ -207,6 +211,7 @@ export function registerAdminRoutes(k: Kit) {
     const perms = checkPerms(a, rc.body.permissions);
     assertModules(a, perms);
     const id = await withTenant(runtime, a.ctx, async (c) => {
+      await assertModulesTx(c, perms);
       const id = (await c.query('INSERT INTO roles (tenant_id, name) VALUES ($1,$2) RETURNING id', [a.ctx.tenantId, name])).rows[0].id;
       for (const p of perms) await c.query('INSERT INTO role_permissions (tenant_id, role_id, permission) VALUES ($1,$2,$3)', [a.ctx.tenantId, id, p]);
       await audit(c, a.ctx.tenantId, a.ctx.userId, 'role.created', { type: 'role', id }, undefined, { name, permissions: perms });
@@ -221,6 +226,11 @@ export function registerAdminRoutes(k: Kit) {
     const newName = rc.body.name === undefined ? undefined : str(rc.body.name, 'name', 30).toLowerCase();
     if (perms === undefined && newName === undefined) throw bad('nothing to update');
     await withTenant(runtime, a.ctx, async (c) => {
+      // module lock before the role row; the rights the role GAINS are checked against the modules as they are now
+      if (perms) {
+        const had0 = (await c.query('SELECT permission FROM role_permissions WHERE role_id=$1', [id])).rows.map((x) => x.permission as string);
+        await assertModulesTx(c, perms.filter((p) => !had0.includes(p)));
+      }
       const r = (await c.query('SELECT name FROM roles WHERE id=$1 FOR UPDATE', [id])).rows[0];
       if (!r) throw new HttpError(404, 'NOT_FOUND', 'role not found');
       if (r.name === 'owner') throw new HttpError(409, 'SYSTEM_ROLE', 'the owner role cannot be changed');
@@ -259,14 +269,6 @@ export function registerAdminRoutes(k: Kit) {
         LEFT JOIN tenant_quotas q ON q.tenant_id=t.id WHERE t.id=$1`, [tenantId])).rows[0];
     return { activities: (r.activities ?? []) as string[], states: moduleStates(r.plan_features, r.feature_overrides, r.shop_off) };
   };
-  /** Unfinished work per module (it reserves stock and needs the module's screens to be finished). */
-  const OPEN_WORK: Partial<Record<string, string>> = {
-    kitchen: `SELECT count(DISTINCT o.id) AS n FROM sales_orders o JOIN sales_order_lines l ON l.tenant_id=o.tenant_id AND l.order_id=o.id AND l.prep_required
-               WHERE o.state IN ('confirmed','in_preparation','ready')`,
-    workshop: `SELECT count(*) AS n FROM workshop_orders WHERE state IN ('approved','in_progress','completed')`,
-    orders: `SELECT count(*) AS n FROM order_requests r JOIN sales_orders o ON o.tenant_id=r.tenant_id AND o.id=r.sales_order_id
-              WHERE r.status='accepted' AND o.state IN ('confirmed','in_preparation','ready')`,
-  };
   add('GET', '/tenant/modules', 'session', async (rc) => {
     const a = await authorize(rc, 'settings.manage');
     const { activities, states } = await withTenant(runtime, a.ctx, (c) => loadStates(c, a.ctx.tenantId));
@@ -288,7 +290,7 @@ export function registerAdminRoutes(k: Kit) {
       if (enabled && !st.platformAllowed) throw new HttpError(403, 'FEATURE_NOT_IN_PLAN', 'this module is not included for this shop (plan or platform)');
       if (!enabled && st.shopEnabled) {
         // work in progress holds stock reservations and could no longer be finished once hidden: finish it first
-        const open = OPEN_WORK[def.id] ? Number((await c.query(OPEN_WORK[def.id]!)).rows[0].n) : 0;
+        const open = await openWork(c, def.id);
         if (open > 0) throw new HttpError(409, 'OPEN_WORK', `${open} unfinished ${def.id} order(s): finish, pay or cancel them before switching this module off`);
       }
       await c.query(`INSERT INTO tenant_modules (tenant_id, module, enabled, updated_by) VALUES ($1,$2,$3,$4)
@@ -352,10 +354,14 @@ export function registerAdminRoutes(k: Kit) {
     const refId = rc.query.get('refId') ? uuid(rc.query.get('refId'), 'refId') : null;   // the history of one record (a vehicle, an item...)
     // before/after hold business values only (names, prices, plates, owners): passwords and tokens are never written to the journal
     const rows = (await withTenant(runtime, a.ctx, (c) => c.query(
-      // the journal holds amounts and prices of every branch and has no branch column: a branch-limited member reads only
-      // the entries of their own actions (the owner and all-branch managers read everything)
+      // a branch-limited member reads the entries of their CURRENT branches (derived from the record when read, so a
+      // reassignment takes effect at once, also for their own past actions elsewhere) and only their own shop-wide entries
       `SELECT l.at, l.action, l.ref_type, l.ref_id, u.name AS actor_name, l.before, l.after, l.meta FROM audit_log l LEFT JOIN users u ON u.id=l.actor_id
-        WHERE ($2::uuid IS NULL OR l.ref_id=$2) AND (cardinality($3::uuid[])=0 OR l.actor_id=$4)
+        WHERE ($2::uuid IS NULL OR l.ref_id=$2)
+          AND (cardinality($3::uuid[])=0
+               OR CASE WHEN audit_entry_branch(l.ref_type, l.ref_id, l.after, l.meta) IS NOT NULL
+                       THEN audit_entry_branch(l.ref_type, l.ref_id, l.after, l.meta) = ANY($3::uuid[])   -- CURRENT branches, whoever acted
+                       ELSE l.actor_id=$4 END)                                                           -- shop-wide entries: own actions only
         ORDER BY l.at DESC LIMIT $1`, [limit, refId, a.branchIds, a.ctx.userId]))).rows;
     return { body: { entries: rows } };
   });

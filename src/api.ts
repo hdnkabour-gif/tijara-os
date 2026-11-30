@@ -19,7 +19,7 @@ import { registerOrderRoutes } from './orders.js';
 import { registerMenuRoutes } from './menu.js';
 import { registerPublicRoutes } from './public.js';
 import { mediaStoreFromEnv, type MediaStore } from './mediastore.js';
-import { ENTITLEMENT_SQL, PLATFORM_FEATURES, effectiveSet, moduleOf, moduleStates, permAllowed, type ModuleId } from './entitlements.js';
+import { ENTITLEMENT_SQL, OPEN_WORK, PLATFORM_FEATURES, effectiveSet, moduleOf, moduleStates, openWork, permAllowed, type ModuleId } from './entitlements.js';
 import type { Handler, Rc } from './kit.js';
 import { cancelOrder, quickSale } from './sales.js';
 import { HttpError, RateLimiter, arr, bad, email, num, oneOf, optNum, optStr, optUuid, readJson, readRaw, send, str, uuid } from './http.js';
@@ -51,7 +51,7 @@ export function createApp(d: AppDeps): http.RequestListener {
   const loginByIp = new RateLimiter(30, 15 * 60_000), loginByEmail = new RateLimiter(10, 15 * 60_000), forgotByIp = new RateLimiter(10, 15 * 60_000);
 
   /** Resolve tenant context from the SESSION only (never from the request), check membership, permission and branch scope. */
-  async function authorize(rc: Rc, perm: string, opts: { module?: ModuleId } = {}) {
+  async function authorize(rc: Rc, perm: string, opts: { module?: ModuleId; drain?: boolean } = {}) {
     const s = rc.session!;
     if (!s.activeTenantId) throw new HttpError(400, 'NO_TENANT', 'select a tenant first (POST /auth/switch-tenant)');
     const ctx = { tenantId: s.activeTenantId, userId: s.userId };
@@ -68,8 +68,16 @@ export function createApp(d: AppDeps): http.RequestListener {
     if (row.shop_plan === 'trial' && row.trial_expires_at && new Date(row.trial_expires_at) <= new Date())
       throw new HttpError(423,'TRIAL_EXPIRED','trial expired; all shop records are retained');
     const modules = effectiveSet(moduleStates(row.plan_features, row.feature_overrides, row.shop_off));
-    for (const m of [moduleOf(perm), opts.module ?? 'core'])
-      if (m !== 'core' && !modules.has(m)) throw new HttpError(403,'FEATURE_NOT_IN_PLAN',`module ${m} is not enabled for this shop`);
+    for (const m of [moduleOf(perm), opts.module ?? 'core']) {
+      if (m === 'core' || modules.has(m)) continue;
+      // a module switched off by the platform or a plan change with work still open: finishing that work stays possible
+      if (opts.drain && (await withTenant(d.runtime, ctx, (c) => openWork(c, m))) > 0) continue;
+      // the retry of a finishing step that already succeeded (lost response) only returns its stored result
+      const k = rc.req.headers['idempotency-key'];
+      if (opts.drain && typeof k === 'string' && (await withTenant(d.runtime, ctx, (c) => c.query(
+        `SELECT 1 FROM business_commands WHERE idempotency_key=$1 AND status='succeeded'`, [k]))).rowCount) continue;
+      throw new HttpError(403,'FEATURE_NOT_IN_PLAN',`module ${m} is not enabled for this shop`);
+    }
     if (!row.perms.includes(perm)) throw new HttpError(403, 'FORBIDDEN', `missing permission ${perm}`);
     const branchIds: string[] = row.branch_ids;
     return {
@@ -133,22 +141,26 @@ export function createApp(d: AppDeps): http.RequestListener {
         activeTenantId:support ? s.activeTenantId : null,tenants:[],permissions:[],support}};
     }
     const tenants = await authm.listTenants(d.runtime, s.userId);
-    let permissions: string[] = [], modules: string[] = [];
+    let permissions: string[] = [], modules: string[] = [], draining: string[] = [];
     if (s.activeTenantId) {
       const result = await withTenant(d.runtime, { tenantId:s.activeTenantId,userId:s.userId }, async(c) => {
         const ps = (await c.query(`SELECT t.status,t.plan_id,t.trial_expires_at,${ENTITLEMENT_SQL}
           FROM tenants t JOIN plans p ON p.id=t.plan_id LEFT JOIN tenant_quotas q ON q.tenant_id=t.id WHERE t.id=$1`,
           [s.activeTenantId])).rows[0];
-        if (!ps || ps.status!=='active' || (ps.plan_id==='trial' && ps.trial_expires_at && new Date(ps.trial_expires_at)<=new Date())) return { perms: [], mods: [] };
+        if (!ps || ps.status!=='active' || (ps.plan_id==='trial' && ps.trial_expires_at && new Date(ps.trial_expires_at)<=new Date())) return { perms: [], mods: [], draining: [] as string[] };
         const list = (await c.query(`SELECT rp.permission FROM memberships m JOIN role_permissions rp
           ON rp.tenant_id=m.tenant_id AND rp.role_id=m.role_id
           WHERE m.tenant_id=$1 AND m.user_id=$2 AND m.active ORDER BY 1`,[s.activeTenantId,s.userId])).rows;
         const eff = effectiveSet(moduleStates(ps.plan_features, ps.feature_overrides, ps.shop_off));
-        return { perms: list.map(x=>x.permission as string).filter((p)=>permAllowed(eff,p)), mods: list.length ? [...eff].sort() : [] };
+        // draining modules: off, but with unfinished work the team must still be able to finish (their screens stay)
+        const draining: string[] = [];
+        for (const id of Object.keys(OPEN_WORK)) if (!eff.has(id) && (await openWork(c, id)) > 0) draining.push(id);
+        const usable = new Set([...eff, ...draining]);
+        return { perms: list.map(x=>x.permission as string).filter((p)=>permAllowed(usable,p)), mods: list.length ? [...eff].sort() : [], draining: list.length ? draining : [] };
       });
-      permissions = result.perms; modules = result.mods;
+      permissions = result.perms; modules = result.mods; draining = result.draining;
     }
-    return { body: { user: { id: s.userId, name: s.name, email: s.email }, isPlatformAdmin: false, activeTenantId: s.activeTenantId, tenants, permissions, modules, support: null } };
+    return { body: { user: { id: s.userId, name: s.name, email: s.email }, isPlatformAdmin: false, activeTenantId: s.activeTenantId, tenants, permissions, modules, draining, support: null } };
   });
 
   add('GET', '/activities', 'session', async () => ({ body: { activities: ACTIVITIES.map((a) => ({ id: a.id, label: a.label, sampleItems: a.items.length })) } }));
@@ -349,7 +361,7 @@ export function createApp(d: AppDeps): http.RequestListener {
     };
     const r = await runCommand(d.runtime, a.ctx, { key: idemKey(rc), type: 'stock_receive', payload: p }, async (cc) => {
       const out = await receiveStock(cc, p);
-      await audit(cc.client, a.ctx.tenantId, a.ctx.userId, 'stock.received', { type: 'item', id: p.itemId }, undefined, { qty: p.qty, unitCost: p.unitCost });
+      await audit(cc.client, a.ctx.tenantId, a.ctx.userId, 'stock.received', { type: 'item', id: p.itemId }, undefined, { branchId: p.branchId, qty: p.qty, unitCost: p.unitCost });
       return out;
     });
     return { status: 201, body: r };

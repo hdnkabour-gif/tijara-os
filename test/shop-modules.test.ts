@@ -180,4 +180,142 @@ describe('Shop modules: registry, data kept, audit, roles',()=>{
     const paid=await api.call('POST',`/order-requests/${req}/pay`,{token:A.ownerToken,headers:{'idempotency-key':key()},body:{payments:[{method:'cash',amount:Number(acc.json.total)}]}});
     expect(paid.status).toBe(201);                                                             // no kitchen step left to wait for
   });
+
+  // ── review round 3 ──────────────────────────────────────────────────────────────────────────────────────────────
+  /** A module change being committed: the switch's lock is held and its row change is made but NOT committed yet. */
+  async function holdSwitch(tenantId:string, sqls:[string,unknown[]][]){
+    const c=await owner.connect();
+    await c.query('BEGIN'); await c.query("SELECT set_config('app.tenant_id',$1,true)",[tenantId]);
+    await c.query('SELECT pg_advisory_xact_lock(1917, hashtext($1))',[tenantId]);
+    for(const [q,v] of sqls) await c.query(q,v);
+    return { commit:async()=>{await c.query('COMMIT');c.release();}, rollback:async()=>{await c.query('ROLLBACK');c.release();} };
+  }
+  /** Start a request and prove it is WAITING (not answered) while the other transaction is open. */
+  async function inFlight<T>(p:Promise<T>){
+    let settled=false; const q=p.then((r)=>{settled=true;return r;});
+    await new Promise((r)=>setTimeout(r,400));
+    expect(settled).toBe(false);
+    return { result: q };                                  // wrapped: awaiting the helper must not wait for the answer
+  }
+  const ownerOff=(tenantId:string,m:string):[string,unknown[]]=>[`INSERT INTO tenant_modules (tenant_id,module,enabled) VALUES ($1,$2,false)
+    ON CONFLICT (tenant_id,module) DO UPDATE SET enabled=false`,[tenantId,m]];
+  const platformOff=(tenantId:string,m:string):[string,unknown[]]=>[`INSERT INTO tenant_quotas (tenant_id,feature_overrides) VALUES ($1,jsonb_build_object($2::text,false))
+    ON CONFLICT (tenant_id) DO UPDATE SET feature_overrides=tenant_quotas.feature_overrides||jsonb_build_object($2::text,false)`,[tenantId,m]];
+
+  it('SM11 (TIJ-R02c): a role grant in flight loses against a kitchen switch-off; an in-flight module write makes owner AND platform switches wait',async()=>{
+    for(const off of [ownerOff,platformOff]){
+      const A=await createShop(api,admin,'pro','Grant race',['grill']);
+      const cashier=(await api.call('GET','/roles',as(A.ownerToken))).json.roles.find((r:any)=>r.name==='cashier');
+      const sw=await holdSwitch(A.tenantId,[off(A.tenantId,'kitchen')]);
+      const grant=await inFlight(api.call('PATCH',`/roles/${cashier.id}`,{token:A.ownerToken,body:{permissions:[...cashier.permissions,'kitchen.view']}}));
+      await sw.commit();
+      const r=await grant.result; expect(r.status).toBe(403); expect(r.json.error.code).toBe('FEATURE_NOT_IN_PLAN');
+      const now=(await api.call('GET','/roles',as(A.ownerToken))).json.roles.find((x:any)=>x.name==='cashier');
+      expect(now.permissions).not.toContain('kitchen.view');
+    }
+    // the other direction: a vehicle being written holds the module lock; the owner's and the platform's switches wait for it
+    const G=await createShop(api,admin,'pro','Write first',['mechanic']);
+    for(const change of [()=>api.call('PATCH','/tenant/modules/workshop',{token:G.ownerToken,body:{enabled:false}}),
+                         ()=>api.call('PATCH',`/platform/tenants/${G.tenantId}/controls`,{token:admin.token,body:{features:{workshop:false}}})]){
+      const w=await runtime.connect();
+      await w.query('BEGIN'); await w.query("SELECT set_config('app.tenant_id',$1,true)",[G.tenantId]);
+      await w.query("SELECT assert_tenant_module('workshop')");
+      await w.query(`INSERT INTO workshop_vehicles (tenant_id,plate,make,model) VALUES ($1,$2,'X','Y')`,[G.tenantId,`${Math.floor(Math.random()*90+10)}-W-${Date.now()%100000}`]);
+      const sw=await inFlight(change());
+      await w.query('COMMIT'); w.release();
+      expect((await sw.result).status).toBe(200);
+      // back on for the next round
+      await api.call('PATCH',`/platform/tenants/${G.tenantId}/controls`,{token:admin.token,body:{features:{}}});
+      await api.call('PATCH','/tenant/modules/workshop',{token:G.ownerToken,body:{enabled:true}});
+    }
+    expect((await api.call('GET','/workshop/vehicles',as(G.ownerToken))).json.vehicles).toHaveLength(2);   // both writes kept
+  });
+
+  it('SM12 (TIJ-R02d): the journal follows the member\'s CURRENT branches, also for their own past actions after a reassignment',async()=>{
+    const A=await createShop(api,admin,'pro','Two-branch journal',['grocery']);
+    const B=(await api.call('POST','/branches',{token:A.ownerToken,body:{name:'Branch B'}})).json.id;
+    const item=(await api.call('POST','/items',{token:A.ownerToken,body:{name:'Huile',sku:'HUI-1',price:30,kind:'goods',trackQuantity:true,fulfillment:'stock'}})).json.id;
+    const m=await staff(api,A,'manager',[B]);
+    expect((await api.call('POST','/cash-sessions',{token:m.token,body:{branchId:B,openingFloat:50}})).status).toBe(201);
+    expect((await api.call('POST','/stock/receive',{token:m.token,headers:{'idempotency-key':key()},body:{branchId:B,itemId:item,qty:3,unitCost:20}})).status).toBe(201);
+    expect((await api.call('POST','/cash-sessions',{token:A.ownerToken,body:{branchId:A.branchId,openingFloat:80}})).status).toBe(201);
+    const seen=async()=>(await api.call('GET','/audit',as(m.token))).json.entries.map((e:any)=>e.action+'@'+e.actor_name);
+    expect(await seen()).toEqual(expect.arrayContaining(['cash.opened@manager','stock.received@manager']));
+    expect((await seen()).filter((x:string)=>x.startsWith('cash.opened@Owner'))).toHaveLength(0);     // branch A is not theirs yet
+    // reassigned to branch A only: their own branch-B history (cash, stock cost) is no longer theirs to read; A is
+    expect((await api.call('PATCH',`/users/${m.userId}`,{token:A.ownerToken,body:{branchIds:[A.branchId]}})).status).toBe(200);
+    const after=await seen();
+    expect(after).not.toContain('cash.opened@manager'); expect(after).not.toContain('stock.received@manager');
+    expect(after.some((x:string)=>x.startsWith('cash.opened@Owner'))).toBe(true);
+    // the owner (all branches) still reads everything; customer balances stay protected (SM8)
+    const all=(await api.call('GET','/audit',as(A.ownerToken))).json.entries.map((e:any)=>e.action+'@'+e.actor_name);
+    expect(all).toEqual(expect.arrayContaining(['cash.opened@manager','stock.received@manager']));
+  });
+
+  it('SM13 (TIJ-R02f): work open when the platform or a plan change turns a module off is finished, never lost, duplicated or skipped',async()=>{
+    // kitchen: an order already in the kitchen keeps its preparation steps; payment once; then the module is really gone
+    const K=await createShop(api,admin,'pro','Drain kitchen',['butcher','grill']);
+    const beef=(await api.call('GET','/items',as(K.ownerToken))).json.items.find((i:any)=>i.sku==='BUT-BOEUF').id;
+    await api.call('POST','/stock/receive',{token:K.ownerToken,headers:{'idempotency-key':key()},body:{branchId:K.branchId,itemId:beef,qty:10,unitCost:80}});
+    const g=(await api.call('POST','/grill/orders',{token:K.ownerToken,headers:{'idempotency-key':key()},body:{branchId:K.branchId,label:'T9',lines:[{itemId:beef,qty:1}]}})).json.orderId;
+    expect((await api.call('PATCH',`/platform/tenants/${K.tenantId}/controls`,{token:admin.token,body:{features:{kitchen:false}}})).status).toBe(200);
+    const me=(await api.call('GET','/me',as(K.ownerToken))).json;
+    expect(me.modules).not.toContain('kitchen'); expect(me.draining).toEqual(['kitchen']);
+    expect((await api.call('POST','/grill/orders',{token:K.ownerToken,headers:{'idempotency-key':key()},body:{branchId:K.branchId,lines:[{itemId:beef,qty:1}]}})).status).toBe(403);
+    const pay=(idem:string)=>api.call('POST',`/grill/orders/${g}/pay`,{token:K.ownerToken,headers:{'idempotency-key':idem},body:{payments:[{method:'cash',amount:120}]}});
+    expect((await pay(key())).status).toBe(409);                                                  // not ready: preparation is not skipped
+    for(const step of ['start','ready']) expect((await api.call('POST',`/grill/orders/${g}/${step}`,{token:K.ownerToken,headers:{'idempotency-key':key()},body:{}})).status).toBe(200);
+    const idem=key(); const p1=await pay(idem);
+    expect([200,201]).toContain(p1.status);
+    expect((await pay(idem)).json).toEqual(p1.json);                                              // a retry is the same payment
+    expect((await pay(key())).status).toBe(403);                                                  // never a second one (drained: the kitchen is gone)
+    expect((await api.call('GET','/invoices',as(K.ownerToken))).json.invoices).toHaveLength(1);
+    expect((await api.call('GET','/me',as(K.ownerToken))).json.draining).toEqual([]);
+    expect((await api.call('GET',`/grill/orders?branchId=${K.branchId}`,as(K.ownerToken))).status).toBe(403);   // drained: gone
+
+    // workshop: an approved job when the plan drops the workshop is delivered with its reserved part (no loss, one invoice)
+    const W=await createShop(api,admin,'pro','Drain garage',['mechanic']);
+    const items=(await api.call('GET','/items',as(W.ownerToken))).json.items;
+    const part=items.find((x:any)=>x.sku==='MEC-FILTRE').id, service=items.find((x:any)=>x.sku==='MEC-VIDANGE').id;
+    await api.call('POST','/stock/receive',{token:W.ownerToken,headers:{'idempotency-key':key()},body:{branchId:W.branchId,itemId:part,qty:2,unitCost:30}});
+    const v=(await api.call('POST','/workshop/vehicles',{token:W.ownerToken,body:{plate:'45-D-678',make:'Dacia',model:'Logan',odometerKm:1000}})).json.id;
+    const q=(await api.call('POST','/workshop/orders',{token:W.ownerToken,headers:{'idempotency-key':key()},body:{branchId:W.branchId,vehicleId:v,mileageAtVisit:1000,lines:[{itemId:part,qty:1},{itemId:service,qty:1}]}})).json;
+    expect((await api.call('POST',`/workshop/orders/${q.id}/approve`,{token:W.ownerToken,headers:{'idempotency-key':key()},body:{}})).status).toBe(200);
+    expect((await api.call('PATCH','/tenant/modules/workshop',{token:W.ownerToken,body:{enabled:false}})).json.error.code).toBe('OPEN_WORK');   // owner: finish first
+    expect((await api.call('PATCH',`/platform/tenants/${W.tenantId}/controls`,{token:admin.token,body:{plan:'trial'}})).status).toBe(200);   // trial has no workshop
+    expect((await api.call('POST','/workshop/vehicles',{token:W.ownerToken,body:{plate:'46-D-679',make:'Kia',model:'Rio',odometerKm:1}})).status).toBe(403);
+    for(const step of ['start','complete']) expect((await api.call('POST',`/workshop/orders/${q.id}/${step}`,{token:W.ownerToken,headers:{'idempotency-key':key()},body:{}})).status).toBe(200);
+    const d=await api.call('POST',`/workshop/orders/${q.id}/deliver`,{token:W.ownerToken,headers:{'idempotency-key':key()},body:{payments:[{method:'cash',amount:Number(q.total)}]}});
+    expect([200,201]).toContain(d.status);
+    const filt=(await api.call('GET',`/stock?branchId=${W.branchId}`,as(W.ownerToken))).json.stock.find((x:any)=>x.sku==='MEC-FILTRE');
+    expect(Number(filt.on_hand)).toBe(1); expect(Number(filt.reserved)).toBe(0);
+    expect((await api.call('GET',`/workshop/orders?branchId=${W.branchId}`,as(W.ownerToken))).status).toBe(403);
+
+    // cash: an open drawer cannot be switched off by the owner; after a platform switch-off it can still be closed, not reopened
+    const C=await createShop(api,admin,'pro','Drain cash',['grocery']);
+    const s=(await api.call('POST','/cash-sessions',{token:C.ownerToken,body:{branchId:C.branchId,openingFloat:100}})).json.id;
+    expect((await api.call('PATCH','/tenant/modules/cash',{token:C.ownerToken,body:{enabled:false}})).json.error.code).toBe('OPEN_WORK');
+    expect((await api.call('PATCH',`/platform/tenants/${C.tenantId}/controls`,{token:admin.token,body:{features:{cash:false}}})).status).toBe(200);
+    expect((await api.call('POST',`/cash-sessions/${s}/close`,{token:C.ownerToken,body:{countedCash:100}})).status).toBe(200);
+    expect((await api.call('POST','/cash-sessions',{token:C.ownerToken,body:{branchId:C.branchId,openingFloat:100}})).status).toBe(403);
+  });
+
+  it('SM14 (TIJ-R02f): an accepted order keeps its checkout when the platform turns order-taking off; nothing new is accepted',async()=>{
+    const A=await createShop(api,admin,'pro','Drain inbox',['butcher']);
+    const beef=(await api.call('GET','/items',as(A.ownerToken))).json.items.find((i:any)=>i.sku==='BUT-BOEUF').id;
+    await api.call('POST','/stock/receive',{token:A.ownerToken,headers:{'idempotency-key':key()},body:{branchId:A.branchId,itemId:beef,qty:10,unitCost:80}});
+    expect((await api.call('PATCH',`/items/${beef}`,{token:A.ownerToken,body:{orderable:true}})).status).toBe(200);
+    const mk=async()=>(await api.call('POST','/order-requests',{token:A.ownerToken,headers:{'idempotency-key':key()},body:{branchId:A.branchId,lines:[{itemId:beef,qty:1}]}})).json.id;
+    const r1=await mk(), r2=await mk();
+    const acc=await api.call('POST',`/order-requests/${r1}/accept`,{token:A.ownerToken,headers:{'idempotency-key':key()},body:{}});
+    expect(acc.status).toBe(200);
+    expect((await api.call('PATCH',`/platform/tenants/${A.tenantId}/controls`,{token:admin.token,body:{features:{orders:false}}})).status).toBe(200);
+    expect((await api.call('POST',`/order-requests/${r2}/accept`,{token:A.ownerToken,headers:{'idempotency-key':key()},body:{}})).status).toBe(403);
+    const paid=await api.call('POST',`/order-requests/${r1}/pay`,{token:A.ownerToken,headers:{'idempotency-key':key()},body:{payments:[{method:'cash',amount:Number(acc.json.total)}]}});
+    expect(paid.status).toBe(201);
+    expect((await api.call('GET',`/order-requests?branchId=${A.branchId}`,as(A.ownerToken))).status).toBe(403);   // drained
+    expect((await api.call('PATCH',`/platform/tenants/${A.tenantId}/controls`,{token:admin.token,body:{features:{}}})).status).toBe(200);
+    const pending=(await api.call('GET',`/order-requests?branchId=${A.branchId}&status=pending`,as(A.ownerToken))).json.requests.map((r:any)=>r.id);
+    expect(pending).toEqual([r2]);                                                                 // kept for when it is back
+  });
 });

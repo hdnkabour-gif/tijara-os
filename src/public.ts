@@ -169,6 +169,13 @@ export function registerPublicRoutes(k: Kit) {
     p.toKitchen = kitchen;
     const tracking = trackingFor(tenantId, key);
     const result = await runCommand(runtime, ctx, { key: `web:${key}`, type: 'public_order', payload: { ...p, consent } }, async (cc) => {
+      // the modules and the shop's "accepting orders" switch are read AGAIN in this transaction (module lock first, then
+      // the settings row): a switch-off or a closing committed while this order was in flight wins (TIJ-R02c)
+      try { await cc.client.query("SELECT assert_tenant_module('online'), assert_tenant_module('orders')"); }
+      catch (e: any) { if (e?.code === 'TJM01') throw new HttpError(409, 'CLOSED', 'this shop is not taking online orders right now'); throw e; }
+      const live = (await cc.client.query('SELECT published, accepting_orders, pickup_enabled, dine_in_enabled FROM shop_menu_settings WHERE tenant_id=$1 FOR SHARE', [tenantId])).rows[0];
+      if (!live?.published || !live.accepting_orders) throw new HttpError(409, 'CLOSED', 'this shop is not taking online orders right now');
+      if ((mode === 'pickup' && !live.pickup_enabled) || (mode === 'dine_in' && !live.dine_in_enabled)) throw bad(`${mode === 'pickup' ? 'pickup' : 'dine-in'} is not offered`);
       // one order at a time per shop for the slot check: two customers cannot both take the last place of a slot
       await cc.client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`slots:${tenantId}`]);
       const slot = (await slots(cc.client, tenantId, s)).find((x: { at: string; left: number }) => x.at === p.wantedAt);

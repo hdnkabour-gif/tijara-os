@@ -106,7 +106,7 @@ BEGIN
   PERFORM set_config('app.tenant_id',p_tenant::text,true);
   PERFORM pg_advisory_xact_lock(1917, hashtext(p_tenant::text));      -- module changes wait for in-flight module writes (see 7)
   SELECT jsonb_build_object('plan',t.plan_id,'status',t.status,'reason',t.status_reason,'trialEnd',t.trial_expires_at,'limits',to_jsonb(q))
-    INTO v_before FROM tenants t LEFT JOIN tenant_quotas q ON q.tenant_id=t.id WHERE t.id=p_tenant FOR UPDATE OF t;
+    INTO v_before FROM tenants t LEFT JOIN tenant_quotas q ON q.tenant_id=t.id WHERE t.id=p_tenant FOR NO KEY UPDATE OF t;   -- does not block inserts' key-share locks
   IF v_before IS NULL THEN RETURN false; END IF;
   UPDATE tenants
     SET plan_id=COALESCE(p_plan,plan_id),
@@ -184,3 +184,34 @@ DO $$ DECLARE r record; BEGIN
   END LOOP;
 END $$;
 GRANT EXECUTE ON FUNCTION tenant_module_effective(uuid,text) TO app_runtime;
+
+-- 8) The same check for application transactions that do not insert into a module table (public checkout, acceptance,
+--    menu/media changes, role grants). Called as the FIRST statement of the transaction: lock order is always
+--    "module lock, then rows", the same as the module switches (owner route, platform controls).
+CREATE FUNCTION assert_tenant_module(p_module text) RETURNS void
+LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_advisory_xact_lock_shared(1917, hashtext(app_tenant()::text));
+  IF NOT COALESCE(tenant_module_effective(app_tenant(), p_module), false) THEN
+    RAISE EXCEPTION 'module % is not enabled for this shop', p_module USING ERRCODE='TJM01';
+  END IF;
+END $$;
+GRANT EXECUTE ON FUNCTION assert_tenant_module(text) TO app_runtime;
+
+-- 9) The branch an audit entry belongs to, derived when it is READ (the journal itself stays immutable): the record's
+--    branch for branch records, else a branchId written in the entry, else none (shop-wide entry).
+CREATE FUNCTION audit_entry_branch(p_ref_type text, p_ref_id uuid, p_after jsonb, p_meta jsonb) RETURNS uuid
+LANGUAGE sql STABLE AS $$
+  SELECT CASE p_ref_type
+    WHEN 'sales_order'      THEN (SELECT branch_id FROM sales_orders WHERE id=p_ref_id)
+    WHEN 'order_request'    THEN (SELECT branch_id FROM order_requests WHERE id=p_ref_id)
+    WHEN 'workshop_order'   THEN (SELECT branch_id FROM workshop_orders WHERE id=p_ref_id)
+    WHEN 'vehicle'          THEN (SELECT branch_id FROM workshop_vehicles WHERE id=p_ref_id)
+    WHEN 'cash_session'     THEN (SELECT branch_id FROM cash_sessions WHERE id=p_ref_id)
+    WHEN 'purchase_receipt' THEN (SELECT branch_id FROM purchase_receipts WHERE id=p_ref_id)
+    WHEN 'production_order' THEN (SELECT branch_id FROM production_orders WHERE id=p_ref_id)
+    WHEN 'branch'           THEN p_ref_id
+    ELSE CASE WHEN COALESCE(p_after->>'branchId', p_meta->>'branchId') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+              THEN COALESCE(p_after->>'branchId', p_meta->>'branchId')::uuid END
+  END $$;
+GRANT EXECUTE ON FUNCTION audit_entry_branch(text,uuid,jsonb,jsonb) TO app_runtime;
