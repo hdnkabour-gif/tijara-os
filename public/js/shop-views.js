@@ -147,7 +147,7 @@ export async function customersView(S) {
     manage && h('button', { class: 'btn primary', id: 'new-customer', type: 'button', onclick: () => openCustomer(reload) }, `+ ${t('add')}`)),
     h('div', { class: 'card tablewrap' }, h('table', null, h('thead', null, h('tr', null, [t('name'), t('phone'), t('creditLimit'), t('balance'), manage ? t('actions') : ''].map((x) => h('th', null, x)))),
       h('tbody', null, customers.map((c) => h('tr', { 'data-customer': c.name, class: c.active ? '' : 'muted' },
-        h('td', null, c.name, !c.active && h('span', { class: 'badge bad' }, ` ${t('archived')}`)), h('td', null, c.phone ?? ''), h('td', { class: 'num' }, money(c.credit_limit)), h('td', { class: 'num' }, money(c.balance)),
+        h('td', null, c.name, !c.active && h('span', { class: 'badge bad' }, ` ${t('archived')}`)), h('td', null, c.phone ?? ''), h('td', { class: 'num' }, money(c.credit_limit)), h('td', { class: 'num' }, c.balance == null ? "—" : money(c.balance)),
         h('td', null, manage && h('div', { class: 'row-actions' },
           h('button', { class: 'btn', type: 'button', 'data-action': 'edit', onclick: () => openCustomer(reload, c) }, t('edit')),
           h('button', { class: 'btn danger', type: 'button', 'data-action': 'delete', onclick: async () => {

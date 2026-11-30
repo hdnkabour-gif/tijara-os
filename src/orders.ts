@@ -238,6 +238,9 @@ export function registerOrderRoutes(k: Kit) {
     const result = await runCommand(runtime, a.ctx, { key: idemKey(rc), type: 'order_request_accept', payload: { id } }, async (cc) => {
       const r = (await cc.client.query('SELECT * FROM order_requests WHERE id=$1 FOR UPDATE', [id])).rows[0];
       if (r.status !== 'pending') throw new HttpError(409, 'INVALID_STATE', `this order was already ${r.status}`);
+      // the kitchen may have been switched off since intake: such an order is then paid directly (no stuck preparation)
+      const kitchen = r.to_kitchen && (await cc.client.query('SELECT tenant_module_effective($1,$2) AS on', [cc.tenantId, 'kitchen'])).rows[0].on === true;
+      if (r.to_kitchen && !kitchen) await cc.client.query('UPDATE order_requests SET to_kitchen=false WHERE id=$1', [id]);
       const lines = (await cc.client.query('SELECT * FROM order_request_lines WHERE request_id=$1 ORDER BY line_no', [id])).rows;
       const opts = await loadOptions(cc.client, [...new Set(lines.map((l: any) => l.item_id as string))]);
       const salesLines: LineIn[] = [];
@@ -247,8 +250,8 @@ export function registerOrderRoutes(k: Kit) {
         if (!item?.active) throw new HttpError(409, 'INVALID_STATE', 'a product of this order was archived');
         const { extra } = priceLine(item, opts.get(l.item_id) ?? [], l.choice_ids, Number(l.qty), l.line_no - 1);
         const note = [...l.choice_labels, l.note].filter(Boolean).join(' · ') || undefined;
-        salesLines.push({ itemId: l.item_id, qty: Number(l.qty), prepRequired: r.to_kitchen, note });
-        for (const x of extra) salesLines.push({ itemId: x.itemId, qty: x.qty, prepRequired: r.to_kitchen, note: `↳ ${item.name}` });
+        salesLines.push({ itemId: l.item_id, qty: Number(l.qty), prepRequired: kitchen, note });
+        for (const x of extra) salesLines.push({ itemId: x.itemId, qty: x.qty, prepRequired: kitchen, note: `↳ ${item.name}` });
       }
       const { orderId } = await createOrder(cc, { branchId: r.branch_id, customerId: r.customer_id ?? undefined, lines: salesLines });
       // what the kitchen reads: the table and/or the customer's name (the channel code only when nothing else is known)

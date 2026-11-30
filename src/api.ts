@@ -311,7 +311,10 @@ export function createApp(d: AppDeps): http.RequestListener {
   add('GET', '/customers', 'session', async (rc) => {
     const a = await authorize(rc, 'customers.view');
     return { body: { customers: (await withTenant(d.runtime, a.ctx, (c) => c.query(
-      `SELECT c.id, c.name, c.phone, c.address, c.notes, c.active, c.credit_limit, COALESCE((SELECT sum(amount) FROM receivable_entries r WHERE r.customer_id=c.id),0) AS balance FROM customers c ORDER BY c.name`))).rows } };
+      // customers are shared by the whole shop; their BALANCE spans every branch, so a branch-limited member does not see it
+      `SELECT c.id, c.name, c.phone, c.address, c.notes, c.active, c.credit_limit,
+              CASE WHEN cardinality($1::uuid[])=0 THEN COALESCE((SELECT sum(amount) FROM receivable_entries r WHERE r.customer_id=c.id),0) END AS balance
+         FROM customers c ORDER BY c.name`, [a.branchIds]))).rows } };
   });
   add('POST', '/customers', 'session', async (rc) => {
     const a = await authorize(rc, 'customers.manage');
@@ -425,6 +428,7 @@ export function createApp(d: AppDeps): http.RequestListener {
       case '23514': return { status: 400, code: 'VALIDATION', message: 'value violates a data rule' };
       case '22P02': case '22003': return { status: 400, code: 'VALIDATION', message: 'invalid value' };
       case '42501': return { status: 403, code: 'FORBIDDEN', message: 'not allowed' };
+      case 'TJM01': return { status: 403, code: 'FEATURE_NOT_IN_PLAN', message: 'this module is not enabled for this shop' };
       case 'TJ403': return { status: 403, code: 'PLAN_UPGRADE_REQUIRED', message: 'a trial shop cannot receive modules outside its plan' };
       case 'P0001': return { status: 403, code: 'QUOTA', message: String(e.message).replace(/^.*?(plan .*)$/s, '$1') };
     }

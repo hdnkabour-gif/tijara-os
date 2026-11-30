@@ -45,7 +45,12 @@ LANGUAGE sql SECURITY INVOKER AS $$
        WHEN 'production' THEN EXISTS (SELECT 1 FROM production_orders p WHERE p.tenant_id=t.id)
        WHEN 'workshop'   THEN EXISTS (SELECT 1 FROM workshop_vehicles v WHERE v.tenant_id=t.id) OR EXISTS (SELECT 1 FROM workshop_orders w WHERE w.tenant_id=t.id)
        WHEN 'orders'     THEN EXISTS (SELECT 1 FROM order_requests r WHERE r.tenant_id=t.id)
-       WHEN 'online'     THEN EXISTS (SELECT 1 FROM shop_menu_settings s WHERE s.tenant_id=t.id AND s.published)
+                           OR EXISTS (SELECT 1 FROM item_option_groups g WHERE g.tenant_id=t.id)
+       -- any trace of the online menu counts, published or not: settings, dish cards, photos/videos, web orders
+       WHEN 'online'     THEN EXISTS (SELECT 1 FROM shop_menu_settings s WHERE s.tenant_id=t.id)
+                           OR EXISTS (SELECT 1 FROM item_menu x WHERE x.tenant_id=t.id)
+                           OR EXISTS (SELECT 1 FROM item_media x WHERE x.tenant_id=t.id)
+                           OR EXISTS (SELECT 1 FROM order_requests r WHERE r.tenant_id=t.id AND r.channel='web')
      END
   ON CONFLICT DO NOTHING $$;
 REVOKE ALL ON FUNCTION tenant_backfill_module_defaults(uuid) FROM PUBLIC;
@@ -99,6 +104,7 @@ BEGIN
     END LOOP;
   END IF;
   PERFORM set_config('app.tenant_id',p_tenant::text,true);
+  PERFORM pg_advisory_xact_lock(1917, hashtext(p_tenant::text));      -- module changes wait for in-flight module writes (see 7)
   SELECT jsonb_build_object('plan',t.plan_id,'status',t.status,'reason',t.status_reason,'trialEnd',t.trial_expires_at,'limits',to_jsonb(q))
     INTO v_before FROM tenants t LEFT JOIN tenant_quotas q ON q.tenant_id=t.id WHERE t.id=p_tenant FOR UPDATE OF t;
   IF v_before IS NULL THEN RETURN false; END IF;
@@ -142,3 +148,39 @@ LANGUAGE sql SECURITY INVOKER AS $$
    WHERE t.id=p_tenant
   ON CONFLICT DO NOTHING $$;
 GRANT EXECUTE ON FUNCTION tenant_apply_module_defaults(uuid), module_default_enabled(jsonb,text) TO app_runtime;
+
+-- 7) The module is checked AGAIN inside the transaction that creates the work (Issue #19 review, TIJ-R02c): the API check
+--    and the write are not the same transaction. Writers take a shared per-shop lock, module changes (owner route,
+--    platform controls) take it exclusively, so a module switched off cannot receive new work committed after it.
+--    Only NEW work is refused; existing records stay readable when the module is back, and finishing them is the
+--    owner's job before switching off (see the API). Maintenance sessions (migrations, restore) have no shop context.
+CREATE FUNCTION tenant_module_effective(p_tenant uuid, p_module text) RETURNS boolean
+LANGUAGE sql STABLE AS $$
+  SELECT COALESCE(CASE WHEN jsonb_typeof(q.feature_overrides->p_module)='boolean' THEN (q.feature_overrides->>p_module)::boolean
+                       ELSE p.features ? p_module END, false)
+     AND NOT EXISTS (SELECT 1 FROM tenant_modules tm WHERE tm.tenant_id=p_tenant AND tm.module=p_module AND NOT tm.enabled)
+    FROM tenants t JOIN plans p ON p.id=t.plan_id LEFT JOIN tenant_quotas q ON q.tenant_id=t.id WHERE t.id=p_tenant $$;
+
+CREATE FUNCTION enforce_tenant_module() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE m text := TG_ARGV[0];
+BEGIN
+  IF app_tenant() IS NULL THEN RETURN NEW; END IF;
+  IF m = 'kitchen' THEN                                                  -- only lines sent to the kitchen
+    IF NOT NEW.prep_required THEN RETURN NEW; END IF;
+  END IF;
+  PERFORM pg_advisory_xact_lock_shared(1917, hashtext(NEW.tenant_id::text));
+  IF NOT COALESCE(tenant_module_effective(NEW.tenant_id, m), false) THEN
+    RAISE EXCEPTION 'module % is not enabled for this shop', m USING ERRCODE='TJM01';
+  END IF;
+  RETURN NEW;
+END $$;
+DO $$ DECLARE r record; BEGIN
+  FOR r IN SELECT * FROM (VALUES ('workshop_vehicles','workshop'),('workshop_orders','workshop'),('production_orders','production'),
+      ('order_requests','orders'),('cash_sessions','cash'),('suppliers','purchases'),('purchase_receipts','purchases'),
+      ('sales_order_lines','kitchen')) AS x(tbl, module) LOOP
+    EXECUTE format('CREATE TRIGGER %I BEFORE INSERT ON %I FOR EACH ROW EXECUTE FUNCTION enforce_tenant_module(%L)',
+      r.tbl||'_module', r.tbl, r.module);
+  END LOOP;
+END $$;
+GRANT EXECUTE ON FUNCTION tenant_module_effective(uuid,text) TO app_runtime;

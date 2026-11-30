@@ -259,6 +259,14 @@ export function registerAdminRoutes(k: Kit) {
         LEFT JOIN tenant_quotas q ON q.tenant_id=t.id WHERE t.id=$1`, [tenantId])).rows[0];
     return { activities: (r.activities ?? []) as string[], states: moduleStates(r.plan_features, r.feature_overrides, r.shop_off) };
   };
+  /** Unfinished work per module (it reserves stock and needs the module's screens to be finished). */
+  const OPEN_WORK: Partial<Record<string, string>> = {
+    kitchen: `SELECT count(DISTINCT o.id) AS n FROM sales_orders o JOIN sales_order_lines l ON l.tenant_id=o.tenant_id AND l.order_id=o.id AND l.prep_required
+               WHERE o.state IN ('confirmed','in_preparation','ready')`,
+    workshop: `SELECT count(*) AS n FROM workshop_orders WHERE state IN ('approved','in_progress','completed')`,
+    orders: `SELECT count(*) AS n FROM order_requests r JOIN sales_orders o ON o.tenant_id=r.tenant_id AND o.id=r.sales_order_id
+              WHERE r.status='accepted' AND o.state IN ('confirmed','in_preparation','ready')`,
+  };
   add('GET', '/tenant/modules', 'session', async (rc) => {
     const a = await authorize(rc, 'settings.manage');
     const { activities, states } = await withTenant(runtime, a.ctx, (c) => loadStates(c, a.ctx.tenantId));
@@ -273,9 +281,16 @@ export function registerAdminRoutes(k: Kit) {
     if (typeof rc.body.enabled !== 'boolean') throw bad('enabled must be true or false');
     const enabled: boolean = rc.body.enabled;
     await withTenant(runtime, a.ctx, async (c) => {
+      // exclusive per-shop lock: waits for work being created right now under this module (DB check, migration 017 §7)
+      await c.query('SELECT pg_advisory_xact_lock(1917, hashtext($1))', [a.ctx.tenantId]);
       const { states } = await loadStates(c, a.ctx.tenantId);
       const st = states.find((m) => m.id === def.id)!;
       if (enabled && !st.platformAllowed) throw new HttpError(403, 'FEATURE_NOT_IN_PLAN', 'this module is not included for this shop (plan or platform)');
+      if (!enabled && st.shopEnabled) {
+        // work in progress holds stock reservations and could no longer be finished once hidden: finish it first
+        const open = OPEN_WORK[def.id] ? Number((await c.query(OPEN_WORK[def.id]!)).rows[0].n) : 0;
+        if (open > 0) throw new HttpError(409, 'OPEN_WORK', `${open} unfinished ${def.id} order(s): finish, pay or cancel them before switching this module off`);
+      }
       await c.query(`INSERT INTO tenant_modules (tenant_id, module, enabled, updated_by) VALUES ($1,$2,$3,$4)
         ON CONFLICT (tenant_id, module) DO UPDATE SET enabled=EXCLUDED.enabled, updated_by=EXCLUDED.updated_by, updated_at=now()`,
         [a.ctx.tenantId, def.id, enabled, a.ctx.userId]);
@@ -337,8 +352,11 @@ export function registerAdminRoutes(k: Kit) {
     const refId = rc.query.get('refId') ? uuid(rc.query.get('refId'), 'refId') : null;   // the history of one record (a vehicle, an item...)
     // before/after hold business values only (names, prices, plates, owners): passwords and tokens are never written to the journal
     const rows = (await withTenant(runtime, a.ctx, (c) => c.query(
+      // the journal holds amounts and prices of every branch and has no branch column: a branch-limited member reads only
+      // the entries of their own actions (the owner and all-branch managers read everything)
       `SELECT l.at, l.action, l.ref_type, l.ref_id, u.name AS actor_name, l.before, l.after, l.meta FROM audit_log l LEFT JOIN users u ON u.id=l.actor_id
-        WHERE ($2::uuid IS NULL OR l.ref_id=$2) ORDER BY l.at DESC LIMIT $1`, [limit, refId]))).rows;
+        WHERE ($2::uuid IS NULL OR l.ref_id=$2) AND (cardinality($3::uuid[])=0 OR l.actor_id=$4)
+        ORDER BY l.at DESC LIMIT $1`, [limit, refId, a.branchIds, a.ctx.userId]))).rows;
     return { body: { entries: rows } };
   });
   void num; void optUuid;
