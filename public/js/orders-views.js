@@ -44,6 +44,7 @@ const opt = (value, label, selected = false) => h('option', { value, selected },
 export async function ordersView(S) {
   let branchId = S.branches[0]?.id, filter = 'pending';
   const root = h('div', { id: 'orders-page' });
+  const drainingOrders = (S.me.draining ?? []).includes('orders');      // finishing accepted orders only
   const canManage = S.me.permissions.includes('orders.manage'), canSell = S.me.permissions.includes('sale.create'), canVoid = S.me.permissions.includes('sale.void');
   const render = async () => {
     const { requests } = await api('GET', `/order-requests?branchId=${branchId}${filter === 'pending' ? '&status=pending' : ''}`);
@@ -58,7 +59,7 @@ export async function ordersView(S) {
       h('p', { class: 'total' }, r.status === 'accepted' ? `${o('total')}: ${money(r.order_total)}` : `${o('quote')}: ${money(r.quote_total)}`),
       r.reason && h('p', { class: 'muted' }, `${o('reason')}: ${r.reason}`),
       r.status === 'pending' && canManage && h('div', { class: 'row' },
-        canSell && btn(o('accept'), () => decide(r, 'accept'), 'primary', { 'data-action': 'accept' }),
+        canSell && !drainingOrders && btn(o('accept'), () => decide(r, 'accept'), 'primary', { 'data-action': 'accept' }),
         btn(o('reject'), () => decide(r, 'reject'), 'danger', { 'data-action': 'reject' })),
       // after acceptance: pay here (at once if it does not go through the kitchen, or once the kitchen marked it ready)
       r.status === 'accepted' && canManage && h('div', { class: 'row' },
@@ -72,7 +73,7 @@ export async function ordersView(S) {
     // put() skips false/null children (replaceChildren would print "false")
     root.replaceChildren();
     put(root, h('div', { class: 'page-heading' }, h('div', null, h('h1', null, o('title')), h('p', { class: 'muted page-intro' }, o('intro'))),
-        canManage && btn(`+ ${o('new')}`, () => newOrder().catch(err), 'primary', { id: 'new-order' })),
+        canManage && !drainingOrders && btn(`+ ${o('new')}`, () => newOrder().catch(err), 'primary', { id: 'new-order' })),
       S.branches.length > 1 && h('div', { class: 'row' }, h('label', { for: 'orders-branch' }, o('branch')),
         h('select', { id: 'orders-branch', onchange: (e) => { branchId = e.target.value; render().catch(err); } }, S.branches.map((b) => opt(b.id, b.name, b.id === branchId)))),
       tabs, h('div', { id: 'order-list', class: 'grid cols-2' }, requests.length ? requests.map(card) : h('p', { class: 'muted' }, o('none'))));

@@ -19,7 +19,7 @@ import { registerOrderRoutes } from './orders.js';
 import { registerMenuRoutes } from './menu.js';
 import { registerPublicRoutes } from './public.js';
 import { mediaStoreFromEnv, type MediaStore } from './mediastore.js';
-import { ENTITLEMENT_SQL, OPEN_WORK, PLATFORM_FEATURES, effectiveSet, moduleOf, moduleStates, openWork, permAllowed, type ModuleId } from './entitlements.js';
+import { DRAINABLE, ENTITLEMENT_SQL, PLATFORM_FEATURES, effectiveSet, moduleOf, moduleStates, openWork, permAllowed, type ModuleId } from './entitlements.js';
 import type { Handler, Rc } from './kit.js';
 import { cancelOrder, quickSale } from './sales.js';
 import { HttpError, RateLimiter, arr, bad, email, num, oneOf, optNum, optStr, optUuid, readJson, readRaw, send, str, uuid } from './http.js';
@@ -154,7 +154,7 @@ export function createApp(d: AppDeps): http.RequestListener {
         const eff = effectiveSet(moduleStates(ps.plan_features, ps.feature_overrides, ps.shop_off));
         // draining modules: off, but with unfinished work the team must still be able to finish (their screens stay)
         const draining: string[] = [];
-        for (const id of Object.keys(OPEN_WORK)) if (!eff.has(id) && (await openWork(c, id)) > 0) draining.push(id);
+        for (const id of DRAINABLE) if (!eff.has(id) && (await openWork(c, id)) > 0) draining.push(id);
         const usable = new Set([...eff, ...draining]);
         return { perms: list.map(x=>x.permission as string).filter((p)=>permAllowed(usable,p)), mods: list.length ? [...eff].sort() : [], draining: list.length ? draining : [] };
       });

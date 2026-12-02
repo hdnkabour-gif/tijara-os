@@ -5,6 +5,7 @@ import { SHOP_TZ, shopToday } from './clock.js';
 import { HttpError, arr, bad, num, optDate, optNum, optStr, optUuid, oneOf, str, uuid } from './http.js';
 import { consumeDirect, receiveStock } from './inventory.js';
 import type { Kit, Authz } from './kit.js';
+import { drainTx } from './entitlements.js';
 import { confirmOrder, createOrder, markReady, payOrder, startPreparation } from './sales.js';
 
 const PAYMENT_METHODS = ['cash', 'card', 'transfer'] as const;
@@ -76,6 +77,7 @@ export function registerGrillRoutes(k: Kit) {
       const a = await authorize(rc, permission, { drain: true }), id = uuid(rc.params.id, 'id');   // finishing existing work
       await branchOrder(a, id);
       const result = await runCommand(runtime, a.ctx, { key: idemKey(rc), type: `grill_${action}`, payload: { id } }, async (cc) => {
+        await drainTx(cc.client, 'kitchen');                       // on, or draining: re-checked in this transaction
         if (action === 'start') await startPreparation(cc, id);
         else await markReady(cc, id);
         await audit(cc.client, cc.tenantId, cc.userId, `grill.${action}`, { type: 'sales_order', id });
@@ -93,6 +95,7 @@ export function registerGrillRoutes(k: Kit) {
       amount: num(p.amount, `payments[${i}].amount`, { positive: true }),
     }));
     const result = await runCommand(runtime, a.ctx, { key: idemKey(rc), type: 'grill_pay', payload: { id, payments } }, async (cc) => {
+      await drainTx(cc.client, 'kitchen');                       // on, or draining: re-checked in this transaction
       const o = (await cc.client.query('SELECT state FROM sales_orders WHERE id=$1 FOR UPDATE', [id])).rows[0];
       if (o?.state !== 'ready') throw new HttpError(409, 'INVALID_STATE', 'the grill must mark the order ready before payment');
       const invoice = await payOrder(cc, { orderId: id, payments });
@@ -252,6 +255,7 @@ export function registerGrillRoutes(k: Kit) {
     const a=await authorize(rc,'cash.manage',{drain:true}),id=uuid(rc.params.id,'id');   // closing an open drawer is finishing work
     const counted=num(rc.body.countedCash,'countedCash',{min:0});
     const result=await withTenant(runtime,a.ctx,async(c)=>{
+      await drainTx(c, 'cash');                       // on, or draining: re-checked in this transaction
       const session=(await c.query('SELECT * FROM cash_sessions WHERE id=$1 FOR UPDATE',[id])).rows[0];
       if(!session) throw new HttpError(404,'NOT_FOUND','cash session not found');
       a.assertBranch(session.branch_id);

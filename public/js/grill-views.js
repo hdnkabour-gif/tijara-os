@@ -63,6 +63,7 @@ const numberInput=(id,value='1',step='0.001')=>h('input',{id,type:'number',min:'
 const branchSelector=(S,id,set)=>h('div',{class:'row'},h('label',{for:'ops-branch'},w('branch')),branchDropdown(S,id,set));
 const stateName=(s)=>s==='confirmed'?w('waiting'):s==='in_preparation'?w('cooking'):w('ready');
 
+const draining=(S,m)=>(S.me.draining??[]).includes(m);   // module off with work left: finish it, create nothing new
 export async function grillView(S){
   let branchId=S.branches[0]?.id;
   const root=h('div');
@@ -102,7 +103,7 @@ export async function grillView(S){
     };
     const rows=[];
     for(const o of orders)rows.push(card(h('div',{class:'row'},h('strong',{class:'grow'},o.service_label||o.id.slice(0,8)),h('span',{class:'badge'},stateName(o.state))),h('ul',{class:'order-lines kitchen-lines'},o.lines.map(l=>h('li',null,h('strong',null,`${l.item} × ${qtyFmt(l.qty)} ${uom(l.unit)}`),l.note?h('span',{class:'kitchen-note'},` — ${l.note}`):''))),h('p',null,money(o.total)),h('div',{class:'row'},...(await actions(o)))));
-    root.replaceChildren(head(w('grill'),S.me.permissions.includes('sale.create')?btn('+ '+w('create'),create,'primary'):null),
+    root.replaceChildren(head(w('grill'),S.me.permissions.includes('sale.create')&&!draining(S,'kitchen')?btn('+ '+w('create'),create,'primary'):null),
       branchSelector(S,branchId,(v)=>{branchId=v;render().catch(danger);}),
       h('h2',null,w('queue')),h('div',{class:'grid tiles'},rows.length?rows:card(w('empty'))));
   };
@@ -207,7 +208,7 @@ export async function cashView(S){
           await api('POST','/cash-sessions',{branchId,openingFloat:Number(fl.value)});toast(w('open'));await render();
         });
       };
-      return canManage&&!sessions.some(s=>!s.closed_at)?btn('+ '+w('open'),open,'primary'):null;
+      return canManage&&!draining(S,'cash')&&!sessions.some(s=>!s.closed_at)?btn('+ '+w('open'),open,'primary'):null;
     };
     root.replaceChildren(head(w('cashbook'),actions()),branchSelector(S,branchId,(v)=>{branchId=v;render().catch(danger);}),
       h('div',{class:'grid tiles'},sessions.length?sessions.map(s=>{

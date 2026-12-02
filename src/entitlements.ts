@@ -59,18 +59,15 @@ export async function shopModules(c: { query: (q: string, v: unknown[]) => Promi
   return r ? effectiveSet(moduleStates(r.plan_features, r.feature_overrides, r.shop_off)) : new Set<string>();
 }
 
-/** Unfinished commercial work per module: it holds stock reservations or money and needs the module's screens to be
- *  finished. While a module is OFF but still has such work it is "draining": existing work can be finished
- *  (routes marked `drain`), new work is refused. The owner cannot switch a module off with work left (409). */
-export const OPEN_WORK: Partial<Record<ModuleId, string>> = {
-  kitchen: `SELECT count(DISTINCT o.id)::int AS n FROM sales_orders o JOIN sales_order_lines l ON l.tenant_id=o.tenant_id AND l.order_id=o.id AND l.prep_required
-             WHERE o.state IN ('confirmed','in_preparation','ready')`,
-  workshop: `SELECT count(*)::int AS n FROM workshop_orders WHERE state IN ('approved','in_progress','completed')`,
-  orders: `SELECT count(*)::int AS n FROM order_requests r JOIN sales_orders o ON o.tenant_id=r.tenant_id AND o.id=r.sales_order_id
-            WHERE r.status='accepted' AND o.state IN ('confirmed','in_preparation','ready')`,
-  cash: `SELECT count(*)::int AS n FROM cash_sessions WHERE closed_at IS NULL`,
-};
-export async function openWork(c: { query: (q: string) => Promise<{ rows: any[] }> }, id: string) {
-  const q = OPEN_WORK[id as ModuleId];
-  return q ? Number((await c.query(q)).rows[0].n) : 0;
+/** Modules whose unfinished commercial work (stock reservations, money) must be finished before they really go away.
+ *  While such a module is OFF but still has work it is "draining": only finishing steps (routes marked `drain`, which
+ *  re-check it in their own transaction: SQL assert_tenant_module_or_drain) stay callable; new work is refused.
+ *  The owner cannot switch a module off with work left (409). The definition of "unfinished" lives in SQL
+ *  (tenant_module_open_work, migration 017) so the API and the database use the same one. */
+export const DRAINABLE = ['kitchen', 'workshop', 'orders', 'cash'] as const;
+export async function openWork(c: { query: (q: string, v: unknown[]) => Promise<{ rows: any[] }> }, id: string) {
+  return (DRAINABLE as readonly string[]).includes(id) ? Number((await c.query('SELECT tenant_module_open_work($1) AS n', [id])).rows[0].n) : 0;
 }
+/** First statement of a finishing transaction: the module is on, or draining (fresh, under the module lock). */
+export const drainTx = (c: { query: (q: string, v: unknown[]) => Promise<unknown> }, id: string) =>
+  c.query('SELECT assert_tenant_module_or_drain($1)', [id]);

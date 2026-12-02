@@ -215,3 +215,27 @@ LANGUAGE sql STABLE AS $$
               THEN COALESCE(p_after->>'branchId', p_meta->>'branchId')::uuid END
   END $$;
 GRANT EXECUTE ON FUNCTION audit_entry_branch(text,uuid,jsonb,jsonb) TO app_runtime;
+
+-- 10) Unfinished work per module (one definition, used by the API and below) and the DRAIN check: a module that is off
+--     (platform, plan) but still has unfinished work accepts only the steps that finish it. The check runs as the FIRST
+--     statement of the finishing transaction, under the same shared module lock as every other module write.
+CREATE FUNCTION tenant_module_open_work(p_module text) RETURNS int
+LANGUAGE sql STABLE AS $$
+  SELECT CASE p_module
+    WHEN 'kitchen'  THEN (SELECT count(DISTINCT o.id)::int FROM sales_orders o JOIN sales_order_lines l
+                            ON l.tenant_id=o.tenant_id AND l.order_id=o.id AND l.prep_required
+                          WHERE o.state IN ('confirmed','in_preparation','ready'))
+    WHEN 'workshop' THEN (SELECT count(*)::int FROM workshop_orders WHERE state IN ('approved','in_progress','completed'))
+    WHEN 'orders'   THEN (SELECT count(*)::int FROM order_requests r JOIN sales_orders o ON o.tenant_id=r.tenant_id AND o.id=r.sales_order_id
+                          WHERE r.status='accepted' AND o.state IN ('confirmed','in_preparation','ready'))
+    WHEN 'cash'     THEN (SELECT count(*)::int FROM cash_sessions WHERE closed_at IS NULL)
+    ELSE 0 END $$;
+CREATE FUNCTION assert_tenant_module_or_drain(p_module text) RETURNS void
+LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_advisory_xact_lock_shared(1917, hashtext(app_tenant()::text));
+  IF COALESCE(tenant_module_effective(app_tenant(), p_module), false) THEN RETURN; END IF;
+  IF tenant_module_open_work(p_module) > 0 THEN RETURN; END IF;               -- draining: finishing is still allowed
+  RAISE EXCEPTION 'module % is not enabled for this shop', p_module USING ERRCODE='TJM01';
+END $$;
+GRANT EXECUTE ON FUNCTION tenant_module_open_work(text), assert_tenant_module_or_drain(text) TO app_runtime;

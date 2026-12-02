@@ -188,7 +188,7 @@ export async function workshopView(S){
     };
     const listing=orders.map(o=>{
       const actions=[];
-      if(permitted&&canSale&&o.state==='quoted')actions.push(btn(w('approve'),transition(o,'approve'),'primary'));
+      if(permitted&&canSale&&o.state==='quoted'&&!(S.me.draining??[]).includes('workshop'))actions.push(btn(w('approve'),transition(o,'approve'),'primary'));
       if(permitted&&o.state==='approved')actions.push(btn(w('start'),transition(o,'start'),'primary'));
       if(permitted&&o.state==='in_progress')actions.push(btn(w('complete'),transition(o,'complete'),'primary'));
       if(permitted&&canSale&&o.state==='completed')actions.push(btn(w('deliver'),()=>payDialog(o),'primary'));
@@ -200,7 +200,7 @@ export async function workshopView(S){
         h('p',null,`${money(o.quote_total)} · ${w('warranty')}: ${o.warranty_days}`+(o.warranty_until?` · ${w('warrantyUntil')} ${dayFmt(o.warranty_until)}`:'')),
         h('div',{class:'row'},...actions));
     });
-    wrap.replaceChildren(title(w('repair'),permitted&&canSale&&products.length&&vehicles.length?btn('+ '+w('newQuote'),quote,'primary'):null),
+    wrap.replaceChildren(title(w('repair'),permitted&&canSale&&products.length&&vehicles.length&&!(S.me.draining??[]).includes('workshop')?btn('+ '+w('newQuote'),quote,'primary'):null),
       branchChoose(S,branchId),h('div',{class:'grid tiles'},listing.length?listing:panel(w('noData'))));
     refreshBranch(wrap,(v)=>{branchId=v;render().catch(error);});
   };

@@ -294,3 +294,6 @@ input[type=color]{width:72px;padding:.2rem}
 .module-row:last-child{border-bottom:0}
 .module-row .grow{min-width:0}
 .switch{display:inline-flex;align-items:center;gap:.35rem;white-space:nowrap;min-height:44px}
+/* a module closing with work left (platform or plan change): finish it, nothing new */
+.drain-banner{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem;padding:.7rem 1rem;margin:0 0 1rem;border-radius:12px;background:#fff7ed;color:#7c2d12;border:1px solid #fdba74;font-size:.9rem}
+.drain-banner a{font-weight:600;color:#7c2d12;min-height:44px;display:inline-flex;align-items:center}

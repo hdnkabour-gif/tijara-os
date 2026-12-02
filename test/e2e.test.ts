@@ -1070,4 +1070,35 @@ describe('web UI in a real browser', () => {
     expect(fr.problems).toEqual([]);
     await fr.ctx.close();
   }, 60_000);
+
+  it('E25: the platform turns the kitchen off with an order still in it: an Arabic phone shows the closing banner, the order can be finished, nothing new can be started', async () => {
+    const shop = await createShop(api, admin, 'pro', 'Drain UI grill', ['butcher', 'grill']);
+    const beef = (await api.call('GET', '/items', { token: shop.ownerToken })).json.items.find((i: any) => i.sku === 'BUT-BOEUF').id;
+    await api.call('POST', '/stock/receive', { token: shop.ownerToken, headers: { 'idempotency-key': key() }, body: { branchId: shop.branchId, itemId: beef, qty: 5, unitCost: 80 } });
+    const id = (await api.call('POST', '/grill/orders', { token: shop.ownerToken, headers: { 'idempotency-key': key() }, body: { branchId: shop.branchId, label: 'T7', lines: [{ itemId: beef, qty: 1 }] } })).json.orderId;
+    expect((await api.call('PATCH', `/platform/tenants/${shop.tenantId}/controls`, { token: admin.token, body: { features: { kitchen: false } } })).status).toBe(200);
+    const own = await newPage({ mobile: true, locale: 'ar-MA' });
+    await uiLogin(own.page, shop.ownerEmail);
+    await own.page.waitForSelector('#tile-sales');
+    await own.page.locator('#drain-banner a[data-module="kitchen"]').click();                // the banner leads to the work to finish
+    await own.page.waitForSelector('text=T7');
+    expect(await own.page.locator('main button.primary', { hasText: '+' }).count()).toBe(0);   // no "new order" while closing
+    await fitsPhone(own.page);
+    // finish it from the screen: start, ready (preparation is not skipped), then payment
+    const stateOf = async () => (await api.call('GET', `/grill/orders?branchId=${shop.branchId}`, { token: shop.ownerToken })).json.orders.find((o: any) => o.id === id).state;
+    for (const next of ['in_preparation', 'ready']) {
+      await own.page.locator('main button.primary').first().click();
+      await expect.poll(stateOf, { timeout: 5000 }).toBe(next);
+      await own.page.locator('main button.primary').first().waitFor();                          // the screen re-rendered with the next step
+    }
+    expect((await api.call('POST', `/grill/orders/${id}/pay`, { token: shop.ownerToken, headers: { 'idempotency-key': key() }, body: { payments: [{ method: 'cash', amount: 120 }] } })).status).toBeLessThan(300);
+    // nothing left: after a reload the banner and the kitchen page are gone, the data stays (one invoice)
+    await own.page.goto(`${base}/app/#/dashboard`); await own.page.reload();
+    await own.page.waitForSelector('#tile-sales');
+    expect(await own.page.locator('#drain-banner').count()).toBe(0);
+    expect(await own.page.locator('nav a[href="#/grill"]').count()).toBe(0);
+    expect((await api.call('GET', '/invoices', { token: shop.ownerToken })).json.invoices).toHaveLength(1);
+    expect(own.problems).toEqual([]);
+    await own.ctx.close();
+  }, 60_000);
 });

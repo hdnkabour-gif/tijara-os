@@ -318,4 +318,27 @@ describe('Shop modules: registry, data kept, audit, roles',()=>{
     const pending=(await api.call('GET',`/order-requests?branchId=${A.branchId}&status=pending`,as(A.ownerToken))).json.requests.map((r:any)=>r.id);
     expect(pending).toEqual([r2]);                                                                 // kept for when it is back
   });
+
+  it('SM15 (review 4): the drain decision is taken again INSIDE the finishing transaction; when the last open work is gone meanwhile, nothing more passes',async()=>{
+    const K=await createShop(api,admin,'pro','Drain race',['butcher','grill']);
+    const beef=(await api.call('GET','/items',as(K.ownerToken))).json.items.find((i:any)=>i.sku==='BUT-BOEUF').id;
+    await api.call('POST','/stock/receive',{token:K.ownerToken,headers:{'idempotency-key':key()},body:{branchId:K.branchId,itemId:beef,qty:10,unitCost:80}});
+    const mk=async()=>(await api.call('POST','/grill/orders',{token:K.ownerToken,headers:{'idempotency-key':key()},body:{branchId:K.branchId,lines:[{itemId:beef,qty:1}]}})).json.orderId;
+    const x=await mk();
+    expect((await api.call('PATCH',`/platform/tenants/${K.tenantId}/controls`,{token:admin.token,body:{features:{kitchen:false}}})).status).toBe(200);
+    // at the database: a draining module passes (open work); a module that is off with no work does not
+    const db=await runtime.connect();
+    try{
+      await db.query('BEGIN'); await db.query("SELECT set_config('app.tenant_id',$1,true)",[K.tenantId]);
+      await db.query("SELECT assert_tenant_module_or_drain('kitchen')");                          // off, but one order is open
+      await expect(db.query("SELECT assert_tenant_module_or_drain('workshop')")).rejects.toMatchObject({code:'TJM01'});   // off (grill shop), nothing open
+    }finally{ await db.query('ROLLBACK'); db.release(); }
+    // the last open order is being closed (uncommitted, under the module lock) while a finishing step for it is in flight
+    const sw=await holdSwitch(K.tenantId,[[`UPDATE sales_orders SET state='cancelled' WHERE id=$1`,[x]]]);
+    const step=await inFlight(api.call('POST',`/grill/orders/${x}/start`,{token:K.ownerToken,headers:{'idempotency-key':key()},body:{}}));
+    await sw.commit();
+    const r=await step.result;
+    expect(r.status).toBe(403); expect(r.json.error.code).toBe('FEATURE_NOT_IN_PLAN');           // the drain ended: refused in the transaction
+    expect((await api.call('GET','/me',as(K.ownerToken))).json.draining).toEqual([]);
+  });
 });

@@ -16,6 +16,19 @@ const S = { me: null, tenant: null, branches: [], branding: null, pendingSupport
 export const state = S;
 
 const can = (p) => S.me?.permissions?.includes(p);
+/** A module switched off by the platform or a plan change while work was still open: only finishing it is possible. */
+const draining = (m) => (S.me?.draining ?? []).includes(m);
+const DRAIN_PAGE = { kitchen: 'grill', workshop: 'workshop', orders: 'orders', cash: 'cashbook' };
+function drainBanner() {
+  const mods = S.me?.draining ?? [];
+  if (!mods.length) return null;
+  const ar = getLang() === 'ar';
+  return h('div', { class: 'drain-banner', role: 'status', id: 'drain-banner' },
+    h('strong', null, ar ? 'وحدات في طور الإغلاق: ' : 'Modules en cours de fermeture : '),
+    ...mods.map((m) => h('a', { href: `#/${DRAIN_PAGE[m]}`, 'data-module': m }, t(`nav_${DRAIN_PAGE[m]}`))),
+    h('span', null, ar ? ' — أكمل العمل الجاري فقط (لا يمكن إنشاء عمل جديد). تختفي الوحدة بعد الانتهاء، وتبقى كل البيانات محفوظة.'
+      : ' — terminez seulement le travail en cours (rien de nouveau ne peut être créé). Le module disparaît ensuite ; toutes les données sont conservées.'));
+}
 const isOwner = () => !S.me?.support && S.me?.tenants?.find((m) => m.tenant_id === S.me.activeTenantId)?.role_name === 'owner';
 export const ownerOfShop = isOwner;
 const ROUTES = [
@@ -31,9 +44,9 @@ const ROUTES = [
   { path: 'suppliers', label: 'nav_suppliers', show: () => can('purchases.view'), view: suppliersView },
   { path: 'cashbook', label: 'nav_cashbook', show: () => can('cash.view'), view: cashView },
   { path: 'transforms', label: 'nav_transforms', show: () => can('production.manage'), view: transformsView },
-  { path: 'vehicles', label: 'nav_vehicles', show: () => can('workshop.view'), view: vehiclesView },
+  { path: 'vehicles', label: 'nav_vehicles', show: () => can('workshop.view') && !draining('workshop'), view: vehiclesView },
   { path: 'workshop', label: 'nav_workshop', show: () => can('workshop.view'), view: workshopView },
-  { path: 'reminders', label: 'nav_reminders', show: () => can('workshop.view'), view: workshopRemindersView },
+  { path: 'reminders', label: 'nav_reminders', show: () => can('workshop.view') && !draining('workshop'), view: workshopRemindersView },
   { path: 'users', label: 'nav_users', show: () => can('users.manage'), view: teamView },
   { path: 'roles', label: 'nav_roles', show: () => can('users.manage'), view: rolesView },
   { path: 'settings', label: 'nav_settings', show: () => can('settings.manage') || can('branches.manage'), view: settingsView },
@@ -158,7 +171,7 @@ async function render() {
     h('nav', { class: 'nav', 'aria-label': 'navigation' },
       h('span', { class: 'nav-section-label' }, t('workspaceNav')),
       visible.filter((r) => !r.hidden).map((r) => h('a', { href: `#/${r.path}`, ...(r.path === current.path ? { 'aria-current': 'page' } : {}) }, t(r.label)))),
-    main));
+    drainBanner(), main));
   await mount(main, current, query);
 
 }

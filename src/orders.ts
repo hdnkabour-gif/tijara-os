@@ -3,6 +3,7 @@ import { runCommand } from './commands.js';
 import { withTenant } from './db.js';
 import { HttpError, arr, bad, num, oneOf, optUuid, str, uuid } from './http.js';
 import type { Kit, Rc } from './kit.js';
+import { drainTx } from './entitlements.js';
 import { cancelOrder, confirmOrder, createOrder, payOrder, type LineIn } from './sales.js';
 
 /**
@@ -274,6 +275,7 @@ export function registerOrderRoutes(k: Kit) {
     const payments = list(rc.body.payments, 'payments', 5).map((p: any, i: number) => ({
       method: oneOf(p.method, `payments[${i}].method`, PAYMENT_METHODS), amount: num(p.amount, `payments[${i}].amount`, { positive: true }) }));
     const result = await runCommand(runtime, a.ctx, { key: idemKey(rc), type: 'order_request_pay', payload: { id, payments } }, async (cc) => {
+      await drainTx(cc.client, 'orders');                       // on, or draining: re-checked in this transaction
       const r = (await cc.client.query(`SELECT r.status, r.to_kitchen, r.sales_order_id, o.state FROM order_requests r
           LEFT JOIN sales_orders o ON o.tenant_id=r.tenant_id AND o.id=r.sales_order_id WHERE r.id=$1 FOR UPDATE OF r`, [id])).rows[0];
       if (r.status !== 'accepted') throw new HttpError(409, 'INVALID_STATE', 'accept the order before taking the payment');
@@ -291,6 +293,7 @@ export function registerOrderRoutes(k: Kit) {
     if (!a.permissions.includes('sale.void')) throw new HttpError(403, 'FORBIDDEN', 'sale.void required to cancel an accepted order');
     const reason = str(rc.body.reason, 'reason', 300);
     const result = await runCommand(runtime, a.ctx, { key: idemKey(rc), type: 'order_request_cancel', payload: { id, reason } }, async (cc) => {
+      await drainTx(cc.client, 'orders');                       // on, or draining: re-checked in this transaction
       const r = (await cc.client.query(`SELECT r.status, r.sales_order_id, o.state FROM order_requests r
           LEFT JOIN sales_orders o ON o.tenant_id=r.tenant_id AND o.id=r.sales_order_id WHERE r.id=$1 FOR UPDATE OF r`, [id])).rows[0];
       if (r.status !== 'accepted' || r.state !== 'confirmed') throw new HttpError(409, 'INVALID_STATE', 'only an accepted order not yet prepared or paid can be cancelled here');
