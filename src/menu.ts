@@ -36,12 +36,9 @@ export function parseHours(v: unknown): Record<string, [string, string][]> {
 }
 
 /** Is a module enabled for this shop (plan + platform override)? */
-export async function shopHasFeature(c: any, tenantId: string, feature: string) {
-  const r = (await c.query(`SELECT p.features, COALESCE(q.feature_overrides,'{}'::jsonb) AS o FROM tenants t JOIN plans p ON p.id=t.plan_id
-      LEFT JOIN tenant_quotas q ON q.tenant_id=t.id WHERE t.id=$1`, [tenantId])).rows[0];
-  if (!r) return false;
-  return typeof r.o?.[feature] === 'boolean' ? r.o[feature] : Array.isArray(r.features) && r.features.includes(feature);
-}
+
+/** The online module, checked again inside the writing transaction (shared module lock; see migration 017 §8). */
+const ONLINE_TX = "SELECT assert_tenant_module('online')";
 
 export function registerMenuRoutes(k: Kit) {
   const { add, authorize, runtime, media } = k;
@@ -49,17 +46,17 @@ export function registerMenuRoutes(k: Kit) {
 
   // ───────── settings ─────────
   add('GET', '/menu/settings', 'session', async (rc) => {
-    const a = await authorize(rc, 'catalog.view');
+    const a = await authorize(rc, 'catalog.view', { module: 'online' });
     const out = await withTenant(runtime, a.ctx, async (c) => ({
       settings: (await c.query('SELECT * FROM shop_menu_settings WHERE tenant_id=$1', [a.ctx.tenantId])).rows[0] ?? null,
       slug: (await c.query('SELECT slug FROM tenants WHERE id=$1', [a.ctx.tenantId])).rows[0].slug,
-      online: await shopHasFeature(c, a.ctx.tenantId, 'online'),
+      online: a.modules.has('online'), orders: a.modules.has('orders'),          // the menu UI hides checkout without 'orders'
       mediaStorage: media.enabled,
     }));
     return { body: out };
   });
   add('PUT', '/menu/settings', 'session', async (rc) => {
-    const a = await authorize(rc, 'settings.manage'), b = rc.body;
+    const a = await authorize(rc, 'settings.manage', { module: 'online' }), b = rc.body;
     const s = {
       published: b.published === true, acceptingOrders: b.acceptingOrders === true,
       pickupEnabled: b.pickupEnabled !== false, dineInEnabled: b.dineInEnabled === true,
@@ -71,8 +68,10 @@ export function registerMenuRoutes(k: Kit) {
     if (s.acceptingOrders && !s.published) throw bad('publish the menu before accepting online orders');
     if (s.acceptingOrders && !s.pickupEnabled && !s.dineInEnabled) throw bad('choose pickup and/or dine-in');
     if (s.acceptingOrders && !Object.values(s.hours).some((r) => r.length)) throw bad('set opening hours before accepting online orders');
+    if (s.acceptingOrders && !a.modules.has('orders')) throw new HttpError(403, 'FEATURE_NOT_IN_PLAN', 'taking orders is switched off for this shop (module orders)');
     await withTenant(runtime, a.ctx, async (c) => {
-      if ((s.published || s.acceptingOrders) && !(await shopHasFeature(c, a.ctx.tenantId, 'online'))) throw new HttpError(403, 'FEATURE_NOT_IN_PLAN', 'online menu is not included in this plan');
+      await c.query(ONLINE_TX);                                   // module re-checked in this transaction, before any row lock
+      if (s.acceptingOrders) await c.query("SELECT assert_tenant_module('orders')");
       let branch = s.branchId;
       if (!branch) branch = (await c.query('SELECT id FROM branches ORDER BY name LIMIT 1')).rows[0]?.id ?? null;
       else if (!(await c.query('SELECT 1 FROM branches WHERE id=$1', [branch])).rowCount) throw new HttpError(404, 'NOT_FOUND', 'branch not found');
@@ -91,7 +90,7 @@ export function registerMenuRoutes(k: Kit) {
 
   // ───────── dish cards ─────────
   add('GET', '/menu/items', 'session', async (rc) => {
-    const a = await authorize(rc, 'catalog.view');
+    const a = await authorize(rc, 'catalog.view', { module: 'online' });
     const items = (await withTenant(runtime, a.ctx, (c) => c.query(
       `SELECT i.id, i.sku, i.name, i.price, i.base_uom, i.kind, i.active, i.orderable,
               m.category, m.description, m.ingredients, COALESCE(m.allergens,'{}') AS allergens, m.weight_label, m.serves, m.prep_minutes,
@@ -103,7 +102,7 @@ export function registerMenuRoutes(k: Kit) {
     return { body: { items, allergens: ALLERGENS, limits: { images: MAX_IMAGES, videos: MAX_VIDEOS, ...LIMITS } } };
   });
   add('PUT', '/items/:id/menu', 'session', async (rc) => {
-    const a = await authorize(rc, 'catalog.manage'), id = uuid(rc.params.id, 'id'), b = rc.body;
+    const a = await authorize(rc, 'catalog.manage', { module: 'online' }), id = uuid(rc.params.id, 'id'), b = rc.body;
     const allergens = b.allergens == null ? [] : Array.isArray(b.allergens) ? b.allergens.map((x: unknown) => oneOf(x, 'allergens[]', ALLERGENS)) : bad('allergens must be a list');
     const card = {
       category: txt(b.category, 'category', 60), description: txt(b.description, 'description', 600), ingredients: txt(b.ingredients, 'ingredients', 400),
@@ -111,6 +110,7 @@ export function registerMenuRoutes(k: Kit) {
       prepMinutes: int(b.prepMinutes, 'prepMinutes', 0, 600), soldOut: b.soldOut === true, position: int(b.position, 'position', 0, 10000) ?? 0,
     };
     await withTenant(runtime, a.ctx, async (c) => {
+      await c.query(ONLINE_TX);                                   // module re-checked in this transaction, before any row lock
       if (!(await c.query('SELECT 1 FROM items WHERE id=$1', [id])).rowCount) throw new HttpError(404, 'NOT_FOUND', 'item not found');
       await c.query(`INSERT INTO item_menu (tenant_id,item_id,category,description,ingredients,allergens,weight_label,serves,prep_minutes,sold_out,position)
           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (tenant_id,item_id) DO UPDATE SET category=EXCLUDED.category, description=EXCLUDED.description,
@@ -125,7 +125,7 @@ export function registerMenuRoutes(k: Kit) {
   // ───────── media: upload (raw body), thumbnail, order, alt text, delete, staff preview ─────────
   const store = async (data: Buffer) => { const key = newKey(); await media.put(key, data); return key; };
   add('POST', '/items/:id/media', 'session', async (rc) => {
-    const a = await authorize(rc, 'catalog.manage'), id = uuid(rc.params.id, 'id');
+    const a = await authorize(rc, 'catalog.manage', { module: 'online' }), id = uuid(rc.params.id, 'id');
     needStore();
     const kind = oneOf(rc.query.get('kind') ?? 'image', 'kind', ['image', 'video'] as const);
     let f;
@@ -141,6 +141,7 @@ export function registerMenuRoutes(k: Kit) {
     const key = await store(f.data);
     try {
       const mediaId = await withTenant(runtime, a.ctx, async (c) => {
+        await c.query(ONLINE_TX);                                   // module re-checked in this transaction, before any row lock
         const r = (await c.query(`INSERT INTO item_media (tenant_id,item_id,kind,content_type,storage_key,bytes,width,height,duration_ms,sha256,alt,position,created_by)
             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id`,
           [a.ctx.tenantId, id, f.kind, f.type, key, f.data.length, f.width ?? null, f.height ?? null, f.durationMs ?? null, sha,
@@ -153,7 +154,7 @@ export function registerMenuRoutes(k: Kit) {
   }, { raw: LIMITS.videoBytes + 1024 });
 
   const ownMedia = async (rc: Rc, perm: string) => {
-    const a = await authorize(rc, perm), id = uuid(rc.params.id, 'id');
+    const a = await authorize(rc, perm, { module: 'online' }), id = uuid(rc.params.id, 'id');
     const m = (await withTenant(runtime, a.ctx, (c) => c.query('SELECT * FROM item_media WHERE id=$1', [id]))).rows[0];
     if (!m) throw new HttpError(404, 'NOT_FOUND', 'media not found');
     return { a, m };
@@ -167,19 +168,21 @@ export function registerMenuRoutes(k: Kit) {
     if (f.type !== 'image/jpeg') throw bad('a thumbnail is a JPEG image');            // every browser can produce it
     if ((f.width ?? 0) > 800 || (f.height ?? 0) > 800) throw bad('a thumbnail is at most 800 pixels');
     const key = await store(f.data);
-    await withTenant(runtime, a.ctx, (c) => c.query('UPDATE item_media SET thumb_key=$2 WHERE id=$1', [m.id, key]));
+    try { await withTenant(runtime, a.ctx, async (c) => { await c.query(ONLINE_TX); await c.query('UPDATE item_media SET thumb_key=$2 WHERE id=$1', [m.id, key]); }); }
+    catch (e) { await media.remove(key); throw e; }                  // no orphan thumbnail when the change is refused
     if (m.thumb_key) await media.remove(m.thumb_key);
     return { body: { status: 'ok' } };
   }, { raw: LIMITS.thumbBytes + 1024 });
   add('PATCH', '/media/:id', 'session', async (rc) => {
     const { a, m } = await ownMedia(rc, 'catalog.manage');
-    await withTenant(runtime, a.ctx, (c) => c.query('UPDATE item_media SET alt=$2 WHERE id=$1', [m.id, txt(rc.body.alt, 'alt', 120)]));
+    await withTenant(runtime, a.ctx, async (c) => { await c.query(ONLINE_TX); await c.query('UPDATE item_media SET alt=$2 WHERE id=$1', [m.id, txt(rc.body.alt, 'alt', 120)]); });
     return { body: { status: 'ok' } };
   });
   add('PUT', '/items/:id/media-order', 'session', async (rc) => {
-    const a = await authorize(rc, 'catalog.manage'), id = uuid(rc.params.id, 'id');
+    const a = await authorize(rc, 'catalog.manage', { module: 'online' }), id = uuid(rc.params.id, 'id');
     const ids = (Array.isArray(rc.body.ids) ? rc.body.ids : bad('ids must be a list')).map((x: unknown) => uuid(x, 'ids[]'));
     await withTenant(runtime, a.ctx, async (c) => {
+      await c.query(ONLINE_TX);                                   // module re-checked in this transaction, before any row lock
       const own = (await c.query('SELECT id FROM item_media WHERE item_id=$1', [id])).rows.map((r: any) => r.id).sort();
       if (JSON.stringify([...ids].sort()) !== JSON.stringify(own)) throw bad('send every media id of this product exactly once');
       for (const [i, mid] of ids.entries()) await c.query('UPDATE item_media SET position=$2 WHERE id=$1', [mid, i]);
@@ -189,6 +192,7 @@ export function registerMenuRoutes(k: Kit) {
   add('DELETE', '/media/:id', 'session', async (rc) => {
     const { a, m } = await ownMedia(rc, 'catalog.manage');
     await withTenant(runtime, a.ctx, async (c) => {
+      await c.query(ONLINE_TX);                                   // module re-checked in this transaction, before any row lock
       await c.query('DELETE FROM item_media WHERE id=$1', [m.id]);
       await audit(c, a.ctx.tenantId, a.ctx.userId, 'media.deleted', { type: 'item', id: m.item_id }, undefined, { mediaId: m.id });
     });

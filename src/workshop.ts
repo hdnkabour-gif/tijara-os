@@ -4,6 +4,7 @@ import { withTenant } from './db.js';
 import { SHOP_TZ, shopToday } from './clock.js';
 import { HttpError, arr, bad, num, optStr, optUuid, oneOf, str, uuid } from './http.js';
 import type { Authz, Kit } from './kit.js';
+import { drainTx } from './entitlements.js';
 import { cancelOrder, confirmOrder, createOrder, payOrder } from './sales.js';
 
 const moneyTypes = ['cash','card','transfer'] as const;
@@ -34,7 +35,7 @@ export function registerWorkshopRoutes(k:Kit){
   };
 
   add('GET','/workshop/vehicles','session',async(rc)=>{
-    const a=await authorize(rc,'workshop.view');
+    const a=await authorize(rc,'workshop.view',{drain:true});   // read-only: the jobs page needs it to finish open jobs
     const q=(rc.query.get('q')??'').trim();
     if(q.length>80)throw bad('search too long');
     const vehicles=(await withTenant(runtime,a.ctx,c=>c.query(
@@ -134,7 +135,7 @@ export function registerWorkshopRoutes(k:Kit){
   });
 
   add('GET','/workshop/orders','session',async(rc)=>{
-    const a=await authorize(rc,'workshop.view'),branchId=uuid(rc.query.get('branchId'),'branchId');
+    const a=await authorize(rc,'workshop.view',{drain:true}),branchId=uuid(rc.query.get('branchId'),'branchId');
     a.assertBranch(branchId);
     const orders=(await withTenant(runtime,a.ctx,c=>c.query(`SELECT w.id,w.branch_id,w.vehicle_id,w.customer_id,w.sales_order_id,
       w.state,w.issue_note,w.quote_total,w.mileage_at_visit,w.warranty_days,w.next_service_date,w.next_service_km,
@@ -217,9 +218,10 @@ export function registerWorkshopRoutes(k:Kit){
 
   for(const [verb,from,to] of [['start','approved','in_progress'],['complete','in_progress','completed']] as const){
     add('POST',`/workshop/orders/:id/${verb}`,'session',async(rc)=>{
-      const a=await authorize(rc,'workshop.manage'),id=uuid(rc.params.id,'id');
+      const a=await authorize(rc,'workshop.manage',{drain:true}),id=uuid(rc.params.id,'id');
       await protectedOrder(a,id);
       const result=await runCommand(runtime,a.ctx,{key:idemKey(rc),type:`workshop_${verb}`,payload:{id}},async(cc)=>{
+        await drainTx(cc.client, 'workshop');                       // on, or draining: re-checked in this transaction
         const w=(await cc.client.query('SELECT state FROM workshop_orders WHERE id=$1 FOR UPDATE',[id])).rows[0];
         if(w?.state!==from)throw new HttpError(409,'INVALID_STATE',`expected ${from}`);
         await cc.client.query('UPDATE workshop_orders SET state=$2 WHERE id=$1',[id,to]);
@@ -231,7 +233,7 @@ export function registerWorkshopRoutes(k:Kit){
   }
 
   add('POST','/workshop/orders/:id/deliver','session',async(rc)=>{
-    const a=await authorize(rc,'workshop.manage'),id=uuid(rc.params.id,'id');
+    const a=await authorize(rc,'workshop.manage',{drain:true}),id=uuid(rc.params.id,'id');
     if(!a.permissions.includes('sale.create'))throw new HttpError(403,'FORBIDDEN','sale.create required');
     await protectedOrder(a,id);
     const payments=(rc.body.payments==null?[]:Array.isArray(rc.body.payments)?rc.body.payments:bad('payments must be an array')).map((p:any,i:number)=>({
@@ -239,6 +241,7 @@ export function registerWorkshopRoutes(k:Kit){
       amount:num(p.amount,`payments[${i}].amount`,{positive:true})}));
     if(payments.length>5)throw bad('too many payments');
     const result=await runCommand(runtime,a.ctx,{key:idemKey(rc),type:'workshop_deliver',payload:{id,payments}},async(cc)=>{
+      await drainTx(cc.client, 'workshop');                       // on, or draining: re-checked in this transaction
       const w=(await cc.client.query('SELECT * FROM workshop_orders WHERE id=$1 FOR UPDATE',[id])).rows[0];
       if(!w||w.state!=='completed'||!w.sales_order_id)throw new HttpError(409,'INVALID_STATE','work order must be completed');
       const res=await payOrder(cc,{orderId:w.sales_order_id,payments});
@@ -250,9 +253,10 @@ export function registerWorkshopRoutes(k:Kit){
   });
 
   add('POST','/workshop/orders/:id/cancel','session',async(rc)=>{
-    const a=await authorize(rc,'workshop.manage'),id=uuid(rc.params.id,'id'),reason=str(rc.body.reason,'reason',300);
+    const a=await authorize(rc,'workshop.manage',{drain:true}),id=uuid(rc.params.id,'id'),reason=str(rc.body.reason,'reason',300);
     await protectedOrder(a,id);
     const result=await runCommand(runtime,a.ctx,{key:idemKey(rc),type:'workshop_cancel',payload:{id,reason}},async(cc)=>{
+      await drainTx(cc.client, 'workshop');                       // on, or draining: re-checked in this transaction
       const w=(await cc.client.query('SELECT state,sales_order_id FROM workshop_orders WHERE id=$1 FOR UPDATE',[id])).rows[0];
       if(!w||['cancelled','delivered'].includes(w.state))throw new HttpError(409,'INVALID_STATE','cannot cancel delivered or cancelled work order');
       if(w.sales_order_id){

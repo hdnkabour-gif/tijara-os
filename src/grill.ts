@@ -5,6 +5,7 @@ import { SHOP_TZ, shopToday } from './clock.js';
 import { HttpError, arr, bad, num, optDate, optNum, optStr, optUuid, oneOf, str, uuid } from './http.js';
 import { consumeDirect, receiveStock } from './inventory.js';
 import type { Kit, Authz } from './kit.js';
+import { drainTx } from './entitlements.js';
 import { confirmOrder, createOrder, markReady, payOrder, startPreparation } from './sales.js';
 
 const PAYMENT_METHODS = ['cash', 'card', 'transfer'] as const;
@@ -24,7 +25,7 @@ export function registerGrillRoutes(k: Kit) {
   };
 
   add('GET', '/grill/orders', 'session', async (rc) => {
-    const a = await authorize(rc, 'kitchen.view');
+    const a = await authorize(rc, 'kitchen.view', { drain: true });
     const branchId = uuid(rc.query.get('branchId'), 'branchId');
     a.assertBranch(branchId);
     const orders = (await withTenant(runtime, a.ctx, (c) => c.query(
@@ -40,7 +41,7 @@ export function registerGrillRoutes(k: Kit) {
   });
 
   add('POST', '/grill/orders', 'session', async (rc) => {
-    const a = await authorize(rc, 'sale.create'), b = rc.body;
+    const a = await authorize(rc, 'sale.create', { module: 'kitchen' }), b = rc.body;
     const branchId = uuid(b.branchId, 'branchId');
     a.assertBranch(branchId);
     const allowPrice = a.permissions.includes('sale.price_override');
@@ -73,9 +74,10 @@ export function registerGrillRoutes(k: Kit) {
 
   for (const [action, permission] of [['start', 'kitchen.manage'], ['ready', 'kitchen.manage']] as const) {
     add('POST', `/grill/orders/:id/${action}`, 'session', async (rc) => {
-      const a = await authorize(rc, permission), id = uuid(rc.params.id, 'id');
+      const a = await authorize(rc, permission, { drain: true }), id = uuid(rc.params.id, 'id');   // finishing existing work
       await branchOrder(a, id);
       const result = await runCommand(runtime, a.ctx, { key: idemKey(rc), type: `grill_${action}`, payload: { id } }, async (cc) => {
+        await drainTx(cc.client, 'kitchen');                       // on, or draining: re-checked in this transaction
         if (action === 'start') await startPreparation(cc, id);
         else await markReady(cc, id);
         await audit(cc.client, cc.tenantId, cc.userId, `grill.${action}`, { type: 'sales_order', id });
@@ -86,13 +88,14 @@ export function registerGrillRoutes(k: Kit) {
   }
 
   add('POST', '/grill/orders/:id/pay', 'session', async (rc) => {
-    const a = await authorize(rc, 'sale.create'), id = uuid(rc.params.id, 'id');
+    const a = await authorize(rc, 'sale.create', { module: 'kitchen', drain: true }), id = uuid(rc.params.id, 'id');
     await branchOrder(a, id);
     const payments = arr(rc.body.payments, 'payments', 5).map((p, i) => ({
       method: oneOf(p.method, `payments[${i}].method`, PAYMENT_METHODS),
       amount: num(p.amount, `payments[${i}].amount`, { positive: true }),
     }));
     const result = await runCommand(runtime, a.ctx, { key: idemKey(rc), type: 'grill_pay', payload: { id, payments } }, async (cc) => {
+      await drainTx(cc.client, 'kitchen');                       // on, or draining: re-checked in this transaction
       const o = (await cc.client.query('SELECT state FROM sales_orders WHERE id=$1 FOR UPDATE', [id])).rows[0];
       if (o?.state !== 'ready') throw new HttpError(409, 'INVALID_STATE', 'the grill must mark the order ready before payment');
       const invoice = await payOrder(cc, { orderId: id, payments });
@@ -230,7 +233,7 @@ export function registerGrillRoutes(k: Kit) {
 
   // Opening/closing cash never modifies payment history; it reconciles it.
   add('GET','/cash-sessions','session',async(rc)=>{
-    const a=await authorize(rc,'cash.view'),branchId=uuid(rc.query.get('branchId'),'branchId');
+    const a=await authorize(rc,'cash.view',{drain:true}),branchId=uuid(rc.query.get('branchId'),'branchId');
     a.assertBranch(branchId);
     const sessions=(await withTenant(runtime,a.ctx,(c)=>c.query(
       'SELECT * FROM cash_sessions WHERE branch_id=$1 ORDER BY opened_at DESC LIMIT 50',[branchId]))).rows;
@@ -249,9 +252,10 @@ export function registerGrillRoutes(k: Kit) {
     return {status:201,body:{id}};
   });
   add('POST','/cash-sessions/:id/close','session',async(rc)=>{
-    const a=await authorize(rc,'cash.manage'),id=uuid(rc.params.id,'id');
+    const a=await authorize(rc,'cash.manage',{drain:true}),id=uuid(rc.params.id,'id');   // closing an open drawer is finishing work
     const counted=num(rc.body.countedCash,'countedCash',{min:0});
     const result=await withTenant(runtime,a.ctx,async(c)=>{
+      await drainTx(c, 'cash');                       // on, or draining: re-checked in this transaction
       const session=(await c.query('SELECT * FROM cash_sessions WHERE id=$1 FOR UPDATE',[id])).rows[0];
       if(!session) throw new HttpError(404,'NOT_FOUND','cash session not found');
       a.assertBranch(session.branch_id);
@@ -304,7 +308,7 @@ export function registerGrillRoutes(k: Kit) {
     return {status:201,body:result};
   });
   add('GET','/production/transforms','session',async(rc)=>{
-    const a=await authorize(rc,'stock.view'),branchId=uuid(rc.query.get('branchId'),'branchId');
+    const a=await authorize(rc,'stock.view',{module:'production'}),branchId=uuid(rc.query.get('branchId'),'branchId');
     a.assertBranch(branchId);
     const rows=(await withTenant(runtime,a.ctx,(c)=>c.query(
       "SELECT id,branch_id,total_input_cost,created_at FROM production_orders WHERE branch_id=$1 AND type='transform' ORDER BY created_at DESC LIMIT 100",

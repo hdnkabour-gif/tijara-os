@@ -3,6 +3,7 @@ import { runCommand } from './commands.js';
 import { withTenant } from './db.js';
 import { HttpError, arr, bad, num, oneOf, optUuid, str, uuid } from './http.js';
 import type { Kit, Rc } from './kit.js';
+import { drainTx } from './entitlements.js';
 import { cancelOrder, confirmOrder, createOrder, payOrder, type LineIn } from './sales.js';
 
 /**
@@ -107,13 +108,13 @@ export function registerOrderRoutes(k: Kit) {
 
   // ───────── product options (owner / catalog.manage) ─────────
   add('GET', '/items/:id/options', 'session', async (rc) => {
-    const a = await authorize(rc, 'catalog.view'), id = uuid(rc.params.id, 'id');
+    const a = await authorize(rc, 'catalog.view', { module: 'orders' }), id = uuid(rc.params.id, 'id');
     const groups = await withTenant(runtime, a.ctx, async (c) => (await loadOptions(c, [id])).get(id) ?? []);
     return { body: { groups } };
   });
   /** Replace the whole option set of a product (simple to edit, nothing half-saved). Past requests keep their labels. */
   add('PUT', '/items/:id/options', 'session', async (rc) => {
-    const a = await authorize(rc, 'catalog.manage'), id = uuid(rc.params.id, 'id');
+    const a = await authorize(rc, 'catalog.manage', { module: 'orders' }), id = uuid(rc.params.id, 'id');
     // groups/choices sent back with their id keep it: pending orders that chose them stay valid
     const groups = list(rc.body.groups, 'groups', 10).map((g: any, i: number) => ({
       id: optUuid(g.id, `groups[${i}].id`) ?? null,
@@ -183,12 +184,14 @@ export function registerOrderRoutes(k: Kit) {
     const a = await authorize(rc, 'orders.manage'), b = rc.body;
     const branchId = uuid(b.branchId, 'branchId');
     a.assertBranch(branchId);
+    // the kitchen is a module: asking for it when the shop has none is refused; by default it follows the shop
+    if (b.toKitchen === true && !a.modules.has('kitchen')) throw new HttpError(403, 'FEATURE_NOT_IN_PLAN', 'this shop has no kitchen module');
     const p: RequestIn = {
       branchId, channel: oneOf(b.channel ?? 'counter', 'channel', CHANNELS), mode: oneOf(b.mode ?? 'pickup', 'mode', MODES),
       customerId: optUuid(b.customerId, 'customerId') ?? null, customerName: opt(b.customerName, 'customerName', 100),
       customerPhone: opt(b.customerPhone, 'customerPhone', 30), tableLabel: opt(b.tableLabel, 'tableLabel', 30),
       wantedAt: b.wantedAt == null || b.wantedAt === '' ? null : str(b.wantedAt, 'wantedAt', 40), note: opt(b.note, 'note', 300),
-      toKitchen: b.toKitchen !== false,
+      toKitchen: b.toKitchen !== false && a.modules.has('kitchen'),
       lines: parseLines(b.lines),
     };
     if (p.wantedAt && Number.isNaN(Date.parse(p.wantedAt))) throw bad('wantedAt must be a date and time');
@@ -203,7 +206,7 @@ export function registerOrderRoutes(k: Kit) {
   });
 
   add('GET', '/order-requests', 'session', async (rc) => {
-    const a = await authorize(rc, 'orders.view'), branchId = uuid(rc.query.get('branchId'), 'branchId');
+    const a = await authorize(rc, 'orders.view', { drain: true }), branchId = uuid(rc.query.get('branchId'), 'branchId');
     a.assertBranch(branchId);
     const status = rc.query.get('status') ? oneOf(rc.query.get('status'), 'status', ['pending', 'accepted', 'rejected'] as const) : null;
     const requests = (await withTenant(runtime, a.ctx, (c) => c.query(
@@ -221,8 +224,8 @@ export function registerOrderRoutes(k: Kit) {
     return { body: { requests } };
   });
 
-  const loadRequest = async (rc: Rc, perm: string) => {
-    const a = await authorize(rc, perm), id = uuid(rc.params.id, 'id');
+  const loadRequest = async (rc: Rc, perm: string, drain = false) => {
+    const a = await authorize(rc, perm, { drain }), id = uuid(rc.params.id, 'id');
     const r = (await withTenant(runtime, a.ctx, (c) => c.query('SELECT branch_id FROM order_requests WHERE id=$1', [id]))).rows[0];
     if (!r) throw new HttpError(404, 'NOT_FOUND', 'order request not found');
     a.assertBranch(r.branch_id);
@@ -234,8 +237,12 @@ export function registerOrderRoutes(k: Kit) {
     const { a, id } = await loadRequest(rc, 'orders.manage');
     if (!a.permissions.includes('sale.create')) throw new HttpError(403, 'FORBIDDEN', 'sale.create required to accept an order');
     const result = await runCommand(runtime, a.ctx, { key: idemKey(rc), type: 'order_request_accept', payload: { id } }, async (cc) => {
+      await cc.client.query("SELECT assert_tenant_module('orders')");     // re-checked in this transaction, before the row lock
       const r = (await cc.client.query('SELECT * FROM order_requests WHERE id=$1 FOR UPDATE', [id])).rows[0];
       if (r.status !== 'pending') throw new HttpError(409, 'INVALID_STATE', `this order was already ${r.status}`);
+      // the kitchen may have been switched off since intake: such an order is then paid directly (no stuck preparation)
+      const kitchen = r.to_kitchen && (await cc.client.query('SELECT tenant_module_effective($1,$2) AS on', [cc.tenantId, 'kitchen'])).rows[0].on === true;
+      if (r.to_kitchen && !kitchen) await cc.client.query('UPDATE order_requests SET to_kitchen=false WHERE id=$1', [id]);
       const lines = (await cc.client.query('SELECT * FROM order_request_lines WHERE request_id=$1 ORDER BY line_no', [id])).rows;
       const opts = await loadOptions(cc.client, [...new Set(lines.map((l: any) => l.item_id as string))]);
       const salesLines: LineIn[] = [];
@@ -245,8 +252,8 @@ export function registerOrderRoutes(k: Kit) {
         if (!item?.active) throw new HttpError(409, 'INVALID_STATE', 'a product of this order was archived');
         const { extra } = priceLine(item, opts.get(l.item_id) ?? [], l.choice_ids, Number(l.qty), l.line_no - 1);
         const note = [...l.choice_labels, l.note].filter(Boolean).join(' · ') || undefined;
-        salesLines.push({ itemId: l.item_id, qty: Number(l.qty), prepRequired: r.to_kitchen, note });
-        for (const x of extra) salesLines.push({ itemId: x.itemId, qty: x.qty, prepRequired: r.to_kitchen, note: `↳ ${item.name}` });
+        salesLines.push({ itemId: l.item_id, qty: Number(l.qty), prepRequired: kitchen, note });
+        for (const x of extra) salesLines.push({ itemId: x.itemId, qty: x.qty, prepRequired: kitchen, note: `↳ ${item.name}` });
       }
       const { orderId } = await createOrder(cc, { branchId: r.branch_id, customerId: r.customer_id ?? undefined, lines: salesLines });
       // what the kitchen reads: the table and/or the customer's name (the channel code only when nothing else is known)
@@ -263,11 +270,12 @@ export function registerOrderRoutes(k: Kit) {
   /** Checkout of an accepted order from the inbox: at once when it does not go through the kitchen, else once it is ready.
    *  Same payment engine as everywhere (invoice issued once, stock committed once); retries replay the stored result. */
   add('POST', '/order-requests/:id/pay', 'session', async (rc) => {
-    const { a, id } = await loadRequest(rc, 'orders.manage');
+    const { a, id } = await loadRequest(rc, 'orders.manage', true);
     if (!a.permissions.includes('sale.create')) throw new HttpError(403, 'FORBIDDEN', 'sale.create required to take a payment');
     const payments = list(rc.body.payments, 'payments', 5).map((p: any, i: number) => ({
       method: oneOf(p.method, `payments[${i}].method`, PAYMENT_METHODS), amount: num(p.amount, `payments[${i}].amount`, { positive: true }) }));
     const result = await runCommand(runtime, a.ctx, { key: idemKey(rc), type: 'order_request_pay', payload: { id, payments } }, async (cc) => {
+      await drainTx(cc.client, 'orders');                       // on, or draining: re-checked in this transaction
       const r = (await cc.client.query(`SELECT r.status, r.to_kitchen, r.sales_order_id, o.state FROM order_requests r
           LEFT JOIN sales_orders o ON o.tenant_id=r.tenant_id AND o.id=r.sales_order_id WHERE r.id=$1 FOR UPDATE OF r`, [id])).rows[0];
       if (r.status !== 'accepted') throw new HttpError(409, 'INVALID_STATE', 'accept the order before taking the payment');
@@ -281,10 +289,11 @@ export function registerOrderRoutes(k: Kit) {
   });
   /** An accepted order that will not be collected: the sale is cancelled and its reserved stock released (before any preparation). */
   add('POST', '/order-requests/:id/cancel', 'session', async (rc) => {
-    const { a, id } = await loadRequest(rc, 'orders.manage');
+    const { a, id } = await loadRequest(rc, 'orders.manage', true);
     if (!a.permissions.includes('sale.void')) throw new HttpError(403, 'FORBIDDEN', 'sale.void required to cancel an accepted order');
     const reason = str(rc.body.reason, 'reason', 300);
     const result = await runCommand(runtime, a.ctx, { key: idemKey(rc), type: 'order_request_cancel', payload: { id, reason } }, async (cc) => {
+      await drainTx(cc.client, 'orders');                       // on, or draining: re-checked in this transaction
       const r = (await cc.client.query(`SELECT r.status, r.sales_order_id, o.state FROM order_requests r
           LEFT JOIN sales_orders o ON o.tenant_id=r.tenant_id AND o.id=r.sales_order_id WHERE r.id=$1 FOR UPDATE OF r`, [id])).rows[0];
       if (r.status !== 'accepted' || r.state !== 'confirmed') throw new HttpError(409, 'INVALID_STATE', 'only an accepted order not yet prepared or paid can be cancelled here');

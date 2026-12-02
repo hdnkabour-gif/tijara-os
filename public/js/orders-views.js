@@ -44,6 +44,7 @@ const opt = (value, label, selected = false) => h('option', { value, selected },
 export async function ordersView(S) {
   let branchId = S.branches[0]?.id, filter = 'pending';
   const root = h('div', { id: 'orders-page' });
+  const drainingOrders = (S.me.draining ?? []).includes('orders');      // finishing accepted orders only
   const canManage = S.me.permissions.includes('orders.manage'), canSell = S.me.permissions.includes('sale.create'), canVoid = S.me.permissions.includes('sale.void');
   const render = async () => {
     const { requests } = await api('GET', `/order-requests?branchId=${branchId}${filter === 'pending' ? '&status=pending' : ''}`);
@@ -58,7 +59,7 @@ export async function ordersView(S) {
       h('p', { class: 'total' }, r.status === 'accepted' ? `${o('total')}: ${money(r.order_total)}` : `${o('quote')}: ${money(r.quote_total)}`),
       r.reason && h('p', { class: 'muted' }, `${o('reason')}: ${r.reason}`),
       r.status === 'pending' && canManage && h('div', { class: 'row' },
-        canSell && btn(o('accept'), () => decide(r, 'accept'), 'primary', { 'data-action': 'accept' }),
+        canSell && !drainingOrders && btn(o('accept'), () => decide(r, 'accept'), 'primary', { 'data-action': 'accept' }),
         btn(o('reject'), () => decide(r, 'reject'), 'danger', { 'data-action': 'reject' })),
       // after acceptance: pay here (at once if it does not go through the kitchen, or once the kitchen marked it ready)
       r.status === 'accepted' && canManage && h('div', { class: 'row' },
@@ -72,7 +73,7 @@ export async function ordersView(S) {
     // put() skips false/null children (replaceChildren would print "false")
     root.replaceChildren();
     put(root, h('div', { class: 'page-heading' }, h('div', null, h('h1', null, o('title')), h('p', { class: 'muted page-intro' }, o('intro'))),
-        canManage && btn(`+ ${o('new')}`, () => newOrder().catch(err), 'primary', { id: 'new-order' })),
+        canManage && !drainingOrders && btn(`+ ${o('new')}`, () => newOrder().catch(err), 'primary', { id: 'new-order' })),
       S.branches.length > 1 && h('div', { class: 'row' }, h('label', { for: 'orders-branch' }, o('branch')),
         h('select', { id: 'orders-branch', onchange: (e) => { branchId = e.target.value; render().catch(err); } }, S.branches.map((b) => opt(b.id, b.name, b.id === branchId)))),
       tabs, h('div', { id: 'order-list', class: 'grid cols-2' }, requests.length ? requests.map(card) : h('p', { class: 'muted' }, o('none'))));
@@ -114,7 +115,9 @@ export async function ordersView(S) {
     mode.addEventListener('change', () => { tableBox.hidden = mode.value !== 'dine_in'; table.required = mode.value === 'dine_in'; });
     const name = h('input', { id: 'o-name', maxlength: '100' }), phone = h('input', { id: 'o-phone', type: 'tel', dir: 'ltr', maxlength: '30' });
     const wanted = h('input', { id: 'o-wanted', type: 'datetime-local' }), note = h('input', { id: 'o-note', maxlength: '300' });
-    const kitchen = h('input', { id: 'o-kitchen', type: 'checkbox', checked: S.me.permissions.includes('kitchen.view') });
+    // the kitchen choice exists only in a shop whose kitchen module is on (the server refuses it otherwise)
+    const hasKitchen = (S.me.modules ?? []).includes('kitchen');
+    const kitchen = h('input', { id: 'o-kitchen', type: 'checkbox', checked: hasKitchen });
     const linesBox = h('div', { id: 'o-lines' }), lines = []; let n = 0;
     const addLine = () => {
       const i = n++, product = sel(`o-item-${i}`, items.map((it) => opt(it.id, `${it.name} · ${money(it.price)}${it.base_uom === 'kg' ? '/kg' : ''}`)));
@@ -152,7 +155,7 @@ export async function ordersView(S) {
     } }, h('div', { class: 'grid tiles' }, h('div', null, ...field(o('channel'), channel, 'o-channel')), h('div', null, ...field(o('mode'), mode, 'o-mode'))),
       tableBox, ...field(o('customer'), name, 'o-name'), ...field(o('phone'), phone, 'o-phone'), ...field(o('wanted'), wanted, 'o-wanted'),
       linesBox, btn(`+ ${o('addLine')}`, addLine), ...field(o('note'), note, 'o-note'),
-      h('div', { class: 'perm-row' }, kitchen, h('label', { for: 'o-kitchen' }, o('toKitchen'))), box,
+      hasKitchen && h('div', { class: 'perm-row' }, kitchen, h('label', { for: 'o-kitchen' }, o('toKitchen'))), box,
       h('div', { class: 'row' }, submit, btn(o('close'), () => m.close()))));
   };
   await render();
